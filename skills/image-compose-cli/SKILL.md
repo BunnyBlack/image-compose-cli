@@ -31,6 +31,7 @@ description: Use when an AI Agent needs deterministic, Photoshop-free CLI image 
 4. **绝不对贴花本体做大半径羽化**：仅对显式遮挡边界（`--occluder` / `--visible-mask`）做约 `1.5 px` 微羽化；`render` 强制断言 `full_pixels_changed_outside_alpha == 0`。
 5. **严守姿态闸门**：`decal` 仅覆盖正面至中度三分之四视角（`|yaw| ≤ 35°`、`|pitch| ≤ 25°`、`|roll| ≤ 30°`、无严重前折挤压）；超界返回 `pose_out_of_range`（退出码 `2`），不硬套 2D 变形。
 6. **临时与试验输出统一落盘工作目录 `temp/<job>/`**：每轮均从同一张干净原图重算，绝不把已叠加草图喂回下一轮。
+7. **维护通用性红线**：维护或扩展本 CLI + Skill 时，**严禁引入任何下游项目专属资源、图片素材、私有路径、特定角色/作品名称或业务特化描述**；所有新增子命令、参数与示例须保持领域中立通用，业务特化封装仅留在调用方仓库内。
 
 ---
 

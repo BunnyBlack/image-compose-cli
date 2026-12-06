@@ -72,6 +72,14 @@ image-compose decal render \
 
 See [skills/image-compose-cli/SKILL.md](skills/image-compose-cli/SKILL.md) and [skills/image-compose-cli/references/decal-perspective-and-blending.md](skills/image-compose-cli/references/decal-perspective-and-blending.md) for the full 3-round Agent workflow, coordinate conventions, pose gate rules, and surface presets.
 
+## Maintenance & Generality Policy
+
+This repository ships **CLI + Skill only** and is intentionally kept domain-neutral and reusable:
+
+- **Do not commit any image or media assets** (tests must synthesize inputs at runtime under gitignored `temp/`).
+- **Do not introduce downstream project-specific descriptions, local paths, character/IP references, or bespoke workflow rules** into the CLI, `SKILL.md`, or `references/`. Keep project-specific presets and wrappers in downstream repositories.
+- See [AGENTS.md](AGENTS.md) for the full maintenance checklist.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
