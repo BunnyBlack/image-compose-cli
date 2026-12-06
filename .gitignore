@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# Local scratch & test outputs
+temp/
+tmp/
+.pytest_cache/
+
+# Guard against accidentally committing image/media assets
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.psd
+*.xcf
+*.svg
+*.mp4
+*.mov
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
