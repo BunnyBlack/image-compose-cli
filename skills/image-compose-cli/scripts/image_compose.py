@@ -1,31 +1,27 @@
-"""Deterministic image-compositing & curved-surface decal CLI for AI Agents.
-
-Shipped as part of the standalone `image-compose-cli` skill.
-Current subcommands:
-- `decal preview`: 3D elliptical-cylinder perspective warp + 2x2 visual diagnostic + metrics JSON
-- `decal render`: full-resolution lossless PNG render + alpha mask + SHA-256 audit JSON
-
-Designed as an extensible subcommand CLI so future deterministic compositing modules
-(e.g. translucent fabric scatter, multi-layer blending, Blender 3D decal projection)
-can plug in without changing existing command contracts.
-"""
+"""Project a decal onto a circular arc with parabolic vertical relief and audit the saved PNG."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
+import os
+from collections import deque
+from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 
 MAX_YAW_DEG = 35.0
 MAX_PITCH_DEG = 25.0
 MAX_ROLL_DEG = 30.0
+MIN_JACOBIAN_DET = 1e-6
 
 
 def sha256_file(path: Path) -> str:
@@ -52,202 +48,282 @@ def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
 
-def load_tight_decal(decal_path: Path, alpha_threshold: int = 8) -> tuple[np.ndarray, dict[str, Any]]:
-    """Load RGBA decal, trim transparent margins, and return premultiplied float32 array."""
-    im = Image.open(decal_path).convert("RGBA")
-    arr = np.asarray(im, dtype=np.uint8)
+PAD = 2
+
+
+def check_image_format(im: Image.Image, role: str, modes=("RGB", "RGBA")) -> None:
+    if getattr(im, "n_frames", 1) > 1 or getattr(im, "is_animated", False):
+        raise ValueError(f"{role} must be a single-frame image")
+    # Some decoders expose an 8-bit Pillow mode even for 16-bit RGB(A) files.
+    tiles = getattr(im, "tile", ())
+    raw_modes = [str(args[0] if isinstance(args, tuple) and args else args) for _, _, _, args in tiles]
+    known_format = im.format in {"PNG", "JPEG", "TIFF", "BMP", "WEBP", "PPM"}
+    native_bytes = bool(tiles) and all(tile[0] == "raw" and raw in {"RGB", "RGBA", "BGR", "BGRA", "RGBX", "BGRX"}
+                                       for tile, raw in zip(tiles, raw_modes))
+    if not known_format and not native_bytes:
+        raise ValueError(f"{role}: source bit depth cannot be verified for {im.format}; use an 8-bit PNG")
+    scaled_pixmap = any(codec in ("ppm", "ppm_plain") and isinstance(args, tuple) and args[1] > 255
+                        for codec, _, _, args in tiles)
+    bits = getattr(im, "tag_v2", {}).get(258, ())
+    if isinstance(bits, int):
+        bits = (bits,)
+    if (im.mode not in modes or "transparency" in im.info
+            or scaled_pixmap or any("16" in raw for raw in raw_modes) or any(n > 8 for n in bits)):
+        raise ValueError(f"{role} must use native 8-bit {'/'.join(modes)} without keyed transparency "
+                         f"(got {im.mode}, decoder {raw_modes})")
+
+
+def load_tight_decal(decal_path: Path | io.BytesIO, alpha_threshold: int = 8,
+                     blend_space: str = "srgb") -> tuple[np.ndarray, dict[str, Any]]:
+    with Image.open(decal_path) as im:
+        check_image_format(im, "decal")
+        arr = np.asarray(im.convert("RGBA"))
     alpha = arr[..., 3]
     ys, xs = np.where(alpha > alpha_threshold)
-    if xs.size == 0 or ys.size == 0:
-        raise ValueError(f"Decal image appears completely transparent: {decal_path}")
+    if not xs.size:
+        raise ValueError(f"No decal pixels above alpha threshold {alpha_threshold}")
     x0, x1 = int(xs.min()), int(xs.max()) + 1
     y0, y1 = int(ys.min()), int(ys.max()) + 1
-
-    # Keep 2px transparent pad for clean edge bilinear interpolation
-    h, w = arr.shape[:2]
-    px0, py0 = max(0, x0 - 2), max(0, y0 - 2)
-    px1, py1 = min(w, x1 + 2), min(h, y1 + 2)
-    crop = arr[py0:py1, px0:px1].astype(np.float32) / 255.0
-
-    # Measure UV horizontal mirror symmetry error before warping
-    a_tight = arr[y0:y1, x0:x1, 3].astype(np.float32) / 255.0
-    mirror_err = float(np.mean(np.abs(a_tight - a_tight[:, ::-1])))
-
-    # Convert to premultiplied RGBA float32
-    pre = np.empty_like(crop, dtype=np.float32)
-    pre[..., 3] = crop[..., 3]
-    pre[..., :3] = crop[..., :3] * crop[..., 3:4]
-
-    meta = {
-        "source_size": [w, h],
-        "ink_bbox": [x0, y0, x1, y1],
-        "ink_wh": [x1 - x0, y1 - y0],
-        "aspect": round((x1 - x0) / max(1, (y1 - y0)), 4),
-        "uv_mirror_error": round(mirror_err, 5),
+    crop = arr[y0:y1, x0:x1].astype(np.float32) / 255
+    a = crop[..., 3]
+    mirror_err = float(np.mean(np.abs(a - a[:, ::-1])))
+    if blend_space == "linear":
+        crop[..., :3] = srgb_to_linear(crop[..., :3])
+    crop[..., :3] *= a[..., None]
+    return np.pad(crop, ((PAD, PAD), (PAD, PAD), (0, 0))), {
+        "source_size": [arr.shape[1], arr.shape[0]],
+        "ink_bbox": [x0, y0, x1, y1], "ink_wh": [x1 - x0, y1 - y0],
+        "aspect": (x1 - x0) / (y1 - y0), "uv_mirror_error": round(mirror_err, 5),
     }
-    return pre, meta
 
 
-def forward_project(
-    u: np.ndarray,
-    v: np.ndarray,
-    *,
-    w_half: float,
-    h_half: float,
-    bulge: float,
-    v_bulge: float,
-    yaw_rad: float,
-    pitch_rad: float,
-    roll_rad: float,
-    focal_mult: float,
-    cx: float,
-    cy: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Map normalized decal UV (u, v) in [-1, 1]^2 to image coords (x, y) and front-facing cos."""
-    if bulge > 1e-4:
-        theta_max = bulge * (math.pi * 0.5)
-        r = w_half / theta_max
-        theta = u * theta_max
-        x0 = r * np.sin(theta)
-        z0 = r * (np.cos(theta) - 1.0)
-        front_cos = np.cos(theta + yaw_rad)
+def project_geometry(u, v, *, w_half, h_half, bulge, v_bulge, yaw_rad, pitch_rad,
+                     roll_rad, focal_mult, cx, cy, need_front=True):
+    """Camera-space projection and its four analytic UV partial derivatives."""
+    u, v = np.asarray(u, dtype=np.float32), np.asarray(v, dtype=np.float32)
+    angle = bulge * (math.pi / 2)
+    if angle > 1e-6:
+        theta = u * angle
+        st, ct = np.sin(theta), np.cos(theta)
+        x = w_half * (st / angle)
+        z = -2 * w_half * (np.sin(theta * 0.5) ** 2 / angle)
     else:
-        x0 = u * w_half
-        z0 = np.zeros_like(u, dtype=np.float32)
-        front_cos = np.full_like(u, math.cos(yaw_rad), dtype=np.float32)
+        st, ct = np.zeros_like(u), np.ones_like(u)
+        x, z = w_half * u, np.zeros_like(u)
+    y = h_half * v
+    z = z + v_bulge * h_half * (1 - v * v)
+    ca, sa = math.cos(yaw_rad), math.sin(yaw_rad)
+    cb, sb = math.cos(pitch_rad), math.sin(pitch_rad)
+    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
 
-    y0 = v * h_half
-    if abs(v_bulge) > 1e-4:
-        z0 = z0 + (v_bulge * h_half) * (1.0 - v * v)
+    # Rows of the rotation matrix, including the image-plane roll.
+    xx, xy, xz = cr*ca + sr*sb*sa, -sr*cb, cr*sa - sr*sb*ca
+    yx, yy, yz = sr*ca - cr*sb*sa, cr*cb, sr*sa + cr*sb*ca
+    zx, zy, zz = -cb*sa, -sb, cb*ca
+    px, py, pz = xx*x + xy*y + xz*z, yx*x + yy*y + yz*z, zx*x + zy*y + zz*z
+    f = focal_mult * w_half
+    depth = f - pz
+    # Behind-camera points are marked invalid below. Keep Newton arithmetic finite.
+    safe_depth = np.maximum(depth, f * 1e-6)
+    scale = f / safe_depth
+    xp, yp = px * scale, py * scale
 
-    cyaw, syaw = math.cos(yaw_rad), math.sin(yaw_rad)
-    x1 = x0 * cyaw + z0 * syaw
-    z1 = z0 * cyaw - x0 * syaw
-    y1 = y0
+    slope = -2 * v_bulge * v
+    xu, yu, zu = w_half*(xx*ct - xz*st), w_half*(yx*ct - yz*st), w_half*(zx*ct - zz*st)
+    xv, yv, zv = h_half*(xy + xz*slope), h_half*(yy + yz*slope), h_half*(zy + zz*slope)
+    j = (scale * (xu + (px / safe_depth) * zu), scale * (xv + (px / safe_depth) * zv),
+         scale * (yu + (py / safe_depth) * zu), scale * (yv + (py / safe_depth) * zv))
 
-    cpitch, spitch = math.cos(pitch_rad), math.sin(pitch_rad)
-    y2 = y1 * cpitch + z1 * spitch
-    z2 = -y1 * spitch + z1 * cpitch
+    front = None
+    if need_front:
+        # dP/du cross dP/dv, divided by the common positive w_half*h_half.
+        ny = -ct * slope
+        nx_cam = xx*st + xy*ny + xz*ct
+        ny_cam = yx*st + yy*ny + yz*ct
+        nz_cam = zx*st + zy*ny + zz*ct
+        view_length = np.hypot(np.hypot(px, py), depth)
+        cosine = (-nx_cam*px - ny_cam*py + nz_cam*depth) / (
+            np.hypot(1, ny) * np.maximum(view_length, f * 1e-6))
+        front = np.asarray(np.where(depth > f * 1e-6, np.clip(cosine, -1, 1), -1), dtype=np.float32)
+    return (np.asarray(xp + cx, dtype=np.float32), np.asarray(yp + cy, dtype=np.float32),
+            front, tuple(np.asarray(part, dtype=np.float32) for part in j))
 
-    f = max(1e-3, focal_mult * w_half)
-    denom = np.maximum(f - z2, 0.25 * f)
-    persp = f / denom
-    xp = x1 * persp
-    yp = y2 * persp
 
-    croll, sroll = math.cos(roll_rad), math.sin(roll_rad)
-    xr = xp * croll - yp * sroll + cx
-    yr = xp * sroll + yp * croll + cy
-    return xr, yr, front_cos
+def forward_project(u, v, **kw):
+    return project_geometry(u, v, **kw)[:3]
 
 
-def invert_project(
-    x_target: np.ndarray,
-    y_target: np.ndarray,
-    *,
-    w_half: float,
-    h_half: float,
-    bulge: float,
-    v_bulge: float,
-    yaw_rad: float,
-    pitch_rad: float,
-    roll_rad: float,
-    focal_mult: float,
-    cx: float,
-    cy: float,
-    iters: int = 6,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Invert forward_project via damped vectorized 2D Newton-Raphson."""
-    croll, sroll = math.cos(roll_rad), math.sin(roll_rad)
-    dx = x_target - cx
-    dy = y_target - cy
-    xp0 = dx * croll + dy * sroll
-    yp0 = -dx * sroll + dy * croll
-
-    u = np.clip(xp0 / max(1e-3, w_half * max(0.35, math.cos(yaw_rad))), -1.35, 1.35).astype(np.float32)
-    v = np.clip(yp0 / max(1e-3, h_half * max(0.35, math.cos(pitch_rad))), -1.35, 1.35).astype(np.float32)
-
-    eps = np.float32(1e-3)
-    kw = dict(
-        w_half=w_half,
-        h_half=h_half,
-        bulge=bulge,
-        v_bulge=v_bulge,
-        yaw_rad=yaw_rad,
-        pitch_rad=pitch_rad,
-        roll_rad=roll_rad,
-        focal_mult=focal_mult,
-        cx=cx,
-        cy=cy,
-    )
-
+def refine_inverse(u, v, x_target, y_target, iters, kw):
+    """Take damped Newton steps and validate the resulting front-sheet solution."""
+    # Absolute screen coordinates lose fractional precision far from the origin.
+    tolerance = np.maximum(2e-5, 2 * np.finfo(np.float32).eps * np.maximum(np.abs(x_target), np.abs(y_target)))
     for _ in range(iters):
-        fx, fy, _ = forward_project(u, v, **kw)
-        ex = fx - x_target
-        ey = fy - y_target
+        fx, fy, _, (xu, xv, yu, yv) = project_geometry(u, v, need_front=False, **kw)
+        ex, ey = fx - x_target, fy - y_target
+        moving = (np.abs(ex) + np.abs(ey)) > tolerance
+        if not np.any(moving):
+            break
+        det = xu*yv - xv*yu
+        inv = np.divide(1, det, out=np.zeros_like(det), where=moving & (det > MIN_JACOBIAN_DET))
+        next_u = np.clip(u - np.clip((yv*ex - xv*ey)*inv, -.5, .5), -1.5, 1.5)
+        next_v = np.clip(v - np.clip((xu*ey - yu*ex)*inv, -.5, .5), -1.5, 1.5)
+        if np.array_equal(u, next_u) and np.array_equal(v, next_v):
+            break
+        u, v = next_u, next_v
+    fx, fy, front, j = project_geometry(u, v, **kw)
+    xu, xv, yu, yv = j
+    valid = ((np.abs(u) <= 1) & (np.abs(v) <= 1) & (front > 0)
+             & (xu*yv - xv*yu > MIN_JACOBIAN_DET)
+             & (np.hypot(fx - x_target, fy - y_target) < np.maximum(.05, 8 * tolerance)))
+    return u, v, valid, j
 
-        fx_u, fy_u, _ = forward_project(u + eps, v, **kw)
-        fx_v, fy_v, _ = forward_project(u, v + eps, **kw)
 
-        j00 = (fx_u - fx) / eps
-        j10 = (fy_u - fy) / eps
-        j01 = (fx_v - fx) / eps
-        j11 = (fy_v - fy) / eps
+def front_seed_grid(kw):
+    axis = np.linspace(-1, 1, 9, dtype=np.float32)
+    u, v = np.meshgrid(axis, axis)
+    x, y, front = forward_project(u, v, **kw)
+    return tuple(a[front > 0] for a in (u, v, x, y))
 
-        det = j00 * j11 - j01 * j10
-        safe = np.abs(det) > 1e-6
-        inv_det = np.where(safe, 1.0 / np.where(safe, det, 1.0), 0.0)
 
-        du = (j11 * ex - j01 * ey) * inv_det
-        dv = (-j10 * ex + j00 * ey) * inv_det
-
-        u = np.clip(u - np.clip(du, -0.5, 0.5), -1.5, 1.5)
-        v = np.clip(v - np.clip(dv, -0.5, 0.5), -1.5, 1.5)
-
-    fx, fy, front_cos = forward_project(u, v, **kw)
-    resid = np.hypot(fx - x_target, fy - y_target)
-    valid = (
-        (u >= -1.0)
-        & (u <= 1.0)
-        & (v >= -1.0)
-        & (v <= 1.0)
-        & (front_cos > 0.08)
-        & (resid < 0.75)
-    )
+def invert_project(x_target, y_target, *, iters=8, return_jacobian=False, seeds=None, **kw):
+    """Invert the front-facing sheet, retrying failed samples from nearby visible UVs."""
+    x, y = np.broadcast_arrays(x_target, y_target)
+    shape = x.shape
+    x, y = x.ravel(), y.ravel()
+    cr, sr = math.cos(kw["roll_rad"]), math.sin(kw["roll_rad"])
+    dx, dy = x - kw["cx"], y - kw["cy"]
+    u = np.clip((dx*cr + dy*sr) / (kw["w_half"] * max(.35, math.cos(kw["yaw_rad"]))), -1.35, 1.35)
+    v = np.clip((dy*cr - dx*sr) / (kw["h_half"] * max(.35, math.cos(kw["pitch_rad"]))), -1.35, 1.35)
+    u, v, valid, j = refine_inverse(u.astype(np.float32), v.astype(np.float32), x, y, iters, kw)
+    missing = np.flatnonzero(~valid)
+    if missing.size:
+        su, sv, sx, sy = front_seed_grid(kw) if seeds is None else seeds
+        if su.size:
+            tx, ty = x[missing], y[missing]
+            distance = np.full(tx.shape, np.inf)
+            nearest = np.zeros(tx.shape, dtype=np.intp)
+            for i in range(su.size):
+                d = np.hypot(sx[i] - tx, sy[i] - ty)
+                nearer = d < distance
+                nearest[nearer] = i
+                np.minimum(distance, d, out=distance)
+            retry_iters = max(32, 4 * iters)
+            ru, rv, ok, rj = refine_inverse(su[nearest], sv[nearest], tx, ty, retry_iters, kw)
+            recovered = missing[ok]
+            valid[recovered] = True
+            for primary, retry in zip((u, v, *j), (ru, rv, *rj)):
+                primary[recovered] = retry[ok]
+    u, v, valid = (a.reshape(shape) for a in (u, v, valid))
+    if return_jacobian:
+        return u, v, valid, tuple(a.reshape(shape) for a in j)
     return u, v, valid
 
 
-def sample_premul_bilinear(pre: np.ndarray, u: np.ndarray, v: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Bilinearly sample premultiplied RGBA float32 texture at (u, v) in [-1, 1]^2."""
+def sample_premul_bilinear(pre, u, v, valid):
     h, w = pre.shape[:2]
-    sx = (u + 1.0) * 0.5 * (w - 1)
-    sy = (v + 1.0) * 0.5 * (h - 1)
 
-    x0 = np.floor(sx).astype(np.int32)
-    y0 = np.floor(sy).astype(np.int32)
-    x1 = np.clip(x0 + 1, 0, w - 1)
-    y1 = np.clip(y0 + 1, 0, h - 1)
-    x0 = np.clip(x0, 0, w - 1)
-    y0 = np.clip(y0, 0, h - 1)
+    def texel_coordinate(uv, padded_length):
+        length = padded_length - 2 * PAD
+        # UV edges enclose whole texels; a native-scale sample hits its texel center.
+        edge = np.clip(uv, -1, 1)
+        inside = np.clip((edge + 1) * (.5 * length) - .5, 0, length - 1)
+        return np.clip(PAD + inside + (uv - edge) * (.5 * length), 0, padded_length - 1)
 
-    wx = (sx - x0)[..., None]
-    wy = (sy - y0)[..., None]
-
-    c00 = pre[y0, x0]
-    c10 = pre[y0, x1]
-    c01 = pre[y1, x0]
-    c11 = pre[y1, x1]
-
-    out = (
-        c00 * (1.0 - wx) * (1.0 - wy)
-        + c10 * wx * (1.0 - wy)
-        + c01 * (1.0 - wx) * wy
-        + c11 * wx * wy
-    )
-    return np.where(valid[..., None], out, 0.0)
+    sx, sy = texel_coordinate(u, w), texel_coordinate(v, h)
+    ix, iy = sx.astype(np.intp), sy.astype(np.intp)
+    wx = (sx - ix.astype(np.float32))[..., None]
+    wy = (sy - iy.astype(np.float32))[..., None]
+    ix1, iy1 = np.minimum(ix + 1, w - 1), np.minimum(iy + 1, h - 1)
+    top = pre[iy, ix] * (1 - wx) + pre[iy, ix1] * wx
+    bottom = pre[iy1, ix] * (1 - wx) + pre[iy1, ix1] * wx
+    return np.where(np.asarray(valid)[..., None], top * (1 - wy) + bottom * wy, 0)
 
 
-def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> dict[str, Any]:
+def halve_axis(texture, axis):
+    """Equal-area box integration, including the fractional edges of odd-sized levels."""
+    src = np.swapaxes(texture, 0, axis)
+    n = len(src)
+    count = (n + 1) // 2
+    if n == 1:
+        return texture
+    if n % 2 == 0:
+        return np.swapaxes((src[::2] + src[1::2]) * .5, 0, axis)
+    edges = np.arange(count + 1, dtype=np.float64) * (n / count)
+    start = np.floor(edges[:-1]).astype(np.intp)
+    total = np.zeros((count, *src.shape[1:]), dtype=np.float32)
+    for offset in range(3):
+        i = start + offset
+        width = np.maximum(0, np.minimum(edges[1:], i + 1) - np.maximum(edges[:-1], i))
+        total += src[np.minimum(i, n - 1)] * (width * count / n).astype(np.float32)[:, None, None]
+    return np.swapaxes(total, 0, axis)
+
+
+def mip_pyramid(padded):
+    levels = [padded]
+    core = padded[PAD:-PAD, PAD:-PAD]
+    while max(core.shape[:2]) > 1:
+        core = halve_axis(halve_axis(core, 1), 0)
+        levels.append(np.pad(core, ((PAD, PAD), (PAD, PAD), (0, 0))))
+    return levels
+
+
+def sample_mips(levels, u, v, valid, j, ss):
+    h, w = levels[0].shape[:2]
+    xu, xv, yu, yv = j
+    det = xu*yv - xv*yu
+    # Inverse-Jacobian columns are the texture-space steps along screen X and Y.
+    du = (w - 2*PAD) / (2*ss)
+    dv = (h - 2*PAD) / (2*ss)
+    footprint = np.maximum(np.hypot(yv*du, yu*dv), np.hypot(xv*du, xu*dv))
+    footprint = np.divide(footprint, det, out=np.zeros_like(det), where=valid)
+    lod = np.clip(np.log2(np.maximum(1, footprint)), 0, len(levels) - 1)
+    if not np.any(lod):
+        return sample_premul_bilinear(levels[0], u, v, valid)
+    out = np.zeros((*u.shape, 4), dtype=np.float32)
+    for i in range(int(lod.min()), int(np.ceil(lod.max())) + 1):
+        weight = 1 - np.abs(lod - i)
+        use = valid & (weight > 0)
+        if np.any(use):
+            out[use] += sample_premul_bilinear(levels[i], u[use], v[use], True) * weight[use, None]
+    return out
+
+
+def project_texture(pre, roi, kw, ss, tile_size=None):
+    x0, y0, x1, y1 = roi
+    if tile_size is None:
+        # Keep the Newton solver's working set near 128 x 128 subpixel samples.
+        tile_size = max(1, 128 // ss)
+    dst = np.zeros((y1 - y0, x1 - x0, 4), np.float32)
+    grid = np.linspace(-1, 1, 41, dtype=np.float32)
+    px, py, front = forward_project(*np.meshgrid(grid, grid), **kw)
+    if not np.any(front > 0):
+        return dst
+    # At a silhouette or near plane, a sampled front-only bbox can miss an extremum.
+    if np.all(front > 0):
+        bx0, by0 = max(x0, math.floor(px.min()) - 4), max(y0, math.floor(py.min()) - 4)
+        bx1, by1 = min(x1, math.ceil(px.max()) + 5), min(y1, math.ceil(py.max()) + 5)
+    else:
+        bx0, by0, bx1, by1 = roi
+    if bx0 >= bx1 or by0 >= by1:
+        return dst
+    levels = mip_pyramid(pre)
+    seeds = front_seed_grid(kw)
+    sub = (np.arange(ss, dtype=np.float32) + .5) / ss
+    for top in range(by0, by1, tile_size):
+        bottom = min(by1, top + tile_size)
+        ys = (np.arange(top, bottom, dtype=np.float32)[:, None] + sub).ravel()
+        for left in range(bx0, bx1, tile_size):
+            right = min(bx1, left + tile_size)
+            xs = (np.arange(left, right, dtype=np.float32)[:, None] + sub).ravel()
+            u, v, valid, j = invert_project(*np.meshgrid(xs, ys), return_jacobian=True, seeds=seeds, **kw)
+            samples = sample_mips(levels, u, v, valid, j, ss)
+            dst[top-y0:bottom-y0, left-x0:right-x0] = samples.reshape(
+                bottom - top, ss, right - left, ss, 4).mean(axis=(1, 3))
+    return dst
+
+
+def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str,
+                    visible_base: np.ndarray | None = None) -> dict[str, Any]:
     """Estimate target surface mask, luminance stats, and optional skin-surface landmarks inside ROI."""
     x0, y0, x1, y1 = roi
     crop = base_rgb[y0:y1, x0:x1].astype(np.float32)
@@ -255,11 +331,17 @@ def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> 
     r, g, b = crop[..., 0], crop[..., 1], crop[..., 2]
     luma = 0.299 * r + 0.587 * g + 0.114 * b
 
+    visible_roi = None if visible_base is None else visible_base[y0:y1, x0:x1]
+    roi_luma = luma if visible_roi is None else luma[visible_roi]
+    if not roi_luma.size:
+        roi_luma = np.zeros(1, dtype=luma.dtype)
+    roi_median = float(np.median(roi_luma) / 255)
     if surface_mode == "generic":
         surf_mask = np.ones((ch, cw), dtype=bool)
-        l_norm = luma / 255.0
+        l_norm = roi_luma / 255.0
         return {
             "surface_mode": "generic",
+            "roi_luma_median": round(roi_median, 4),
             "surface_mask": surf_mask,
             "surface_luma_median": round(float(np.median(l_norm)), 4),
             "surface_luma_p85": round(float(np.percentile(l_norm, 85)), 4),
@@ -270,14 +352,16 @@ def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> 
         }
 
     # `skin` mode: contiguous warm-skin region + upper dip anchor candidates & lower boundary hint
-    warm_skin = (luma > 120.0) & (r >= g - 4.0) & (r >= b + 4.0) & ((r - b) < 95.0)
+    warm_skin = (luma > 55.0) & (r >= g - 4.0) & (r >= b + 4.0) & ((r - b) < 95.0)
+    if visible_roi is not None:
+        warm_skin &= visible_roi
     sy0, sy1 = int(ch * 0.22), int(ch * 0.72)
     sx0, sx1 = int(cw * 0.28), int(cw * 0.72)
-    seed_mask = warm_skin[sy0:sy1, sx0:sx1]
-    if np.count_nonzero(seed_mask) >= 30:
-        skin_med_rgb = np.median(crop[sy0:sy1, sx0:sx1][seed_mask], axis=0)
-    else:
-        skin_med_rgb = np.median(crop[sy0:sy1, sx0:sx1].reshape(-1, 3), axis=0)
+    sy1, sx1 = max(sy0 + 1, sy1), max(sx0 + 1, sx1)
+    seeds = crop[sy0:sy1, sx0:sx1][warm_skin[sy0:sy1, sx0:sx1]]
+    if not seeds.size:
+        seeds = crop[warm_skin]
+    skin_med_rgb = np.median(seeds, axis=0) if seeds.size else np.zeros(3, dtype=np.float32)
 
     dr = crop[..., 0] - skin_med_rgb[0]
     dg = crop[..., 1] - skin_med_rgb[1]
@@ -288,7 +372,10 @@ def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> 
     c_b = db - d_luma
     chroma_dist = np.sqrt(c_r * c_r + c_g * c_g + c_b * c_b)
 
-    skin_mask = (chroma_dist < 28.0) & (d_luma > -85.0) & (d_luma < 45.0) & (luma > 110.0)
+    skin_mask = ((chroma_dist < 28.0) & (d_luma > -85.0) & (d_luma < 45.0)
+                 & (luma > 30.0) & (r >= g - 6) & (r >= b + 2) & bool(seeds.size))
+    if visible_roi is not None:
+        skin_mask &= visible_roi
 
     cy_c, cx_c = ch // 2, cw // 2
     if not skin_mask[cy_c, cx_c]:
@@ -297,34 +384,43 @@ def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> 
             idx = int(np.argmin((ys_s - cy_c) ** 2 + (xs_s - cx_c) ** 2))
             cy_c, cx_c = int(ys_s[idx]), int(xs_s[idx])
 
-    visited = np.zeros((ch, cw), dtype=bool)
+    # Flood entire connected runs at once (four-neighbour connectivity).
     if skin_mask[cy_c, cx_c]:
-        stack = [(cy_c, cx_c)]
-        visited[cy_c, cx_c] = True
-        while stack:
-            py, px = stack.pop()
-            for ny, nx in ((py - 1, px), (py + 1, px), (py, px - 1), (py, px + 1)):
-                if 0 <= ny < ch and 0 <= nx < cw and not visited[ny, nx] and skin_mask[ny, nx]:
-                    visited[ny, nx] = True
-                    stack.append((ny, nx))
-        skin_mask = visited
+        component = np.zeros_like(skin_mask)
+        queue = deque([(cy_c, cx_c)])
+        while queue:
+            row, col = queue.popleft()
+            if component[row, col]:
+                continue
+            gaps_left = np.flatnonzero(~skin_mask[row, :col])
+            gaps_right = np.flatnonzero(~skin_mask[row, col:])
+            left = int(gaps_left[-1]) + 1 if gaps_left.size else 0
+            right = col + int(gaps_right[0]) if gaps_right.size else cw
+            component[row, left:right] = True
+            for neighbor in (row - 1, row + 1):
+                if 0 <= neighbor < ch:
+                    runs = skin_mask[neighbor, left:right] & ~component[neighbor, left:right]
+                    starts = np.flatnonzero(runs & ~np.r_[False, runs[:-1]])
+                    queue.extend((neighbor, left + int(i)) for i in starts)
+        skin_mask = component
 
-    if np.count_nonzero(skin_mask) > 50:
-        skin_luma = luma[skin_mask] / 255.0
-        l_med = float(np.median(skin_luma))
-        l_p85 = float(np.percentile(skin_luma, 85))
-        l_p95 = float(np.percentile(skin_luma, 95))
-    else:
-        l_med, l_p85, l_p95 = 0.85, 0.92, 0.96
-
+    detected = np.count_nonzero(skin_mask) > 50
+    reference = (luma[skin_mask] if detected else roi_luma) / 255
+    l_med, l_p85, l_p95 = np.percentile(reference, [50, 85, 95])
     row_widths = skin_mask.sum(axis=1)
     valid_rows = np.where(row_widths > cw * 0.2)[0]
     span_width_px = float(np.median(row_widths[valid_rows])) if valid_rows.size > 0 else float(cw * 0.65)
 
-    eroded = Image.fromarray((skin_mask * 255).astype(np.uint8), mode="L").filter(ImageFilter.MinFilter(15))
+    unit = min(cw, ch)
+    erosion = 2 * min(10, max(1, round(unit * .025))) + 1
+    blur_radius = min(16, max(1, unit * .045))
+    eroded = Image.fromarray((skin_mask * 255).astype(np.uint8)).filter(ImageFilter.MinFilter(erosion))
     interior = np.asarray(eroded) > 127
+    if visible_roi is not None:
+        # Keep hidden colors out of the blur used to locate skin landmarks.
+        luma = np.where(visible_roi, luma, l_med * 255)
     blur_luma = np.asarray(
-        Image.fromarray(np.clip(luma, 0, 255).astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(10)),
+        Image.fromarray(np.clip(luma, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(blur_radius)),
         dtype=np.float32,
     )
     dip = np.maximum(0.0, blur_luma - luma)
@@ -333,7 +429,7 @@ def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> 
     score = np.where(interior & band, dip, 0.0)
     anchor_candidates = []
     max_dip = float(score.max()) if score.size > 0 else 0.0
-    if max_dip > 10.0:
+    if detected and max_dip > 10.0:
         work = score.copy()
         for _ in range(2):
             idx = int(np.argmax(work))
@@ -344,26 +440,54 @@ def analyze_surface(base_rgb: np.ndarray, roi: list[int], surface_mode: str) -> 
             anchor_candidates.append({"x": int(x0 + px), "y": int(y0 + py), "score": round(val, 2)})
             work[max(0, py - 18) : min(ch, py + 19), max(0, px - 18) : min(cw, px + 19)] = 0.0
 
-    center_x = (anchor_candidates[0]["x"] - x0) if anchor_candidates else (cw // 2)
-    cx_lo, cx_hi = max(0, center_x - 8), min(cw, center_x + 9)
-    col_skin = skin_mask[:, cx_lo:cx_hi].mean(axis=1) > 0.5
-    start_y = (anchor_candidates[0]["y"] - y0 + 10) if anchor_candidates else int(ch * 0.35)
-    lower_edge_y = y1
-    for yy in range(max(0, start_y), ch):
-        if not col_skin[yy]:
-            lower_edge_y = y0 + yy
-            break
+    def lower_edge(col, start):
+        gaps = np.flatnonzero(~skin_mask[start:, col])
+        return y0 + start + int(gaps[0]) if gaps.size else y1
+
+    for cand in anchor_candidates:
+        cand["lower_edge_y"] = lower_edge(cand["x"] - x0, cand["y"] - y0 + 1)
+    lower_edge_y = (anchor_candidates[0]["lower_edge_y"] if anchor_candidates
+                    else lower_edge(cw // 2, int(ch * .35)))
 
     return {
         "surface_mode": "skin",
+        "skin_detected": bool(detected),
+        "roi_luma_median": round(roi_median, 4),
         "surface_mask": skin_mask,
-        "surface_luma_median": round(l_med, 4),
-        "surface_luma_p85": round(l_p85, 4),
-        "surface_luma_p95": round(l_p95, 4),
+        "surface_luma_median": round(float(l_med), 4),
+        "surface_luma_p85": round(float(l_p85), 4),
+        "surface_luma_p95": round(float(l_p95), 4),
         "span_width_px": round(span_width_px, 1),
         "anchor_candidates": anchor_candidates,
-        "lower_edge_y": int(lower_edge_y),
+        "lower_edge_y": int(lower_edge_y) if detected else None,
     }
+
+
+def clip_polygon(polygon, roi, pad):
+    """Clip before scaling to Pillow drawing coordinates (Sutherland-Hodgman)."""
+    points = polygon
+    x0, y0, x1, y1 = roi
+    for axis, bound, lower in ((0, x0-pad, True), (0, x1+pad, False),
+                               (1, y0-pad, True), (1, y1+pad, False)):
+        if not points:
+            break
+        clipped = []
+        prev = points[-1]
+        prev_in = prev[axis] >= bound if lower else prev[axis] <= bound
+        for curr in points:
+            curr_in = curr[axis] >= bound if lower else curr[axis] <= bound
+            if prev_in != curr_in:
+                # Exact intersections keep even extreme finite endpoints from losing
+                # a near-origin crossing to overflow or cancellation.
+                a, b = Fraction(prev[axis]), Fraction(curr[axis])
+                c, d = Fraction(prev[1-axis]), Fraction(curr[1-axis])
+                cross = c + (bound-a) * (d-c) / (b-a)
+                clipped.append((bound, cross) if axis == 0 else (cross, bound))
+            if curr_in:
+                clipped.append(curr)
+            prev, prev_in = curr, curr_in
+        points = clipped
+    return [(float(x), float(y)) for x, y in points]
 
 
 def rasterize_occluders(
@@ -379,7 +503,18 @@ def rasterize_occluders(
     vis = np.ones((ch, cw), dtype=np.float32)
 
     if visible_mask_path:
-        m = Image.open(visible_mask_path).convert("L")
+        with Image.open(visible_mask_path) as im:
+            if im.mode not in ("1", "L", "RGB", "LA", "RGBA"):
+                raise ValueError(f"Unsupported visible_mask mode: {im.mode}")
+            check_image_format(im, "visible_mask", ("1", "L", "RGB", "LA", "RGBA"))
+            m = im.convert("L")
+            if "A" in im.getbands():
+                alpha = im.getchannel("A")
+                m = ImageChops.multiply(m, alpha)
+                if m.getbbox() is None:
+                    m = alpha
+            if feather_px:
+                m = m.filter(ImageFilter.GaussianBlur(feather_px))
         if m.size == (shape_hw[1], shape_hw[0]):
             m = m.crop((x0, y0, x1, y1))
         elif m.size != (cw, ch):
@@ -391,7 +526,8 @@ def rasterize_occluders(
         occ_img = Image.new("L", (cw * ss, ch * ss), 255)
         draw = ImageDraw.Draw(occ_img)
         for poly in occluders:
-            pts = [((pt[0] - x0) * ss, (pt[1] - y0) * ss) for pt in poly]
+            clipped = clip_polygon(poly, roi, max(4, math.ceil(4 * feather_px)))
+            pts = [((x - x0) * ss, (y - y0) * ss) for x, y in clipped]
             if len(pts) >= 3:
                 draw.polygon(pts, fill=0)
         occ_img = occ_img.resize((cw, ch), Image.Resampling.BOX)
@@ -402,105 +538,113 @@ def rasterize_occluders(
     return np.clip(vis, 0.0, 1.0)
 
 
+def blur_working_pixels(values, radius):
+    """Approximate a Gaussian by three fractional box passes without 8-bit quantization."""
+    if radius == 0:
+        return values
+    variance = radius**2 / 3
+    k = math.floor((math.sqrt(12*variance + 1) - 1) / 2)
+    edge = (2*k + 1) * (variance - k*(k + 1)/3) / (2*((k + 1)**2 - variance))
+    norm = 2*k + 1 + 2*edge
+    result = values
+    for axis in (0, 1):
+        a = np.moveaxis(result, axis, 0)
+        n = len(a)
+        left = np.arange(n) - k
+        right = np.arange(n) + k + 1
+        shape = (n,) + (1,) * (a.ndim - 1)
+        for _ in range(3):
+            prefix = np.empty((n + 1, *a.shape[1:]), dtype=np.float64)
+            prefix[0] = 0
+            np.cumsum(a, axis=0, dtype=np.float64, out=prefix[1:])
+            middle = prefix[np.minimum(right, n)] - prefix[np.maximum(left, 0)]
+            middle += np.maximum(-left, 0).reshape(shape) * a[0]
+            middle += np.maximum(right - n, 0).reshape(shape) * a[-1]
+            ends = a[np.maximum(left - 1, 0)] + a[np.minimum(right, n - 1)]
+            a = ((middle + edge * ends) / norm).astype(np.float32)
+        result = np.moveaxis(a, 0, axis)
+    return np.clip(result, 0, 1)
+
+
+def validate_mask(mask):
+    if not np.all(np.isfinite(mask)) or np.any((mask < 0) | (mask > 1)):
+        raise ValueError("Effective alpha mask must be finite and within [0, 1]")
+
+
+def mask_bytes(mask):
+    validate_mask(mask)
+    return np.where(mask > 0, np.maximum(1, np.rint(mask * 255)), 0).astype(np.uint8)
+
+
 def blend_decal_onto_roi(
-    base_roi_u8: np.ndarray,
-    premul_rgba: np.ndarray,
-    vis_mask: np.ndarray,
-    *,
-    surface_luma_median: float,
-    ink_mode: str,
-    blend_space: str,
-    opacity: float,
-    highlight_knockout: float,
-    highlight_offset: float,
-    highlight_span: float,
-    halo_strength: float,
-    halo_radius: float,
-    emissive_glow: float,
-) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Composite premultiplied decal onto base ROI with adaptive highlight knockout."""
-    base_f = base_roi_u8.astype(np.float32) / 255.0
-    alpha = np.clip(premul_rgba[..., 3], 0.0, 1.0)
-    safe_a = np.maximum(alpha, 1e-6)
-    ink_rgb = np.clip(premul_rgba[..., :3] / safe_a[..., None], 0.0, 1.0)
+    base_roi_u8, premul_rgba, vis_mask, *, surface_luma_median, ink_mode, blend_space,
+    opacity, highlight_knockout, highlight_offset, highlight_span, halo_strength, halo_radius,
+    emissive_glow, halo_color=(1, 1, 1), emissive_glow_radius=3.5, base_alpha_mode="source-over",
+):
+    base = base_roi_u8[..., :3].astype(np.float32) / 255
+    rgba_over = base_roi_u8.shape[2] == 4 and base_alpha_mode == "source-over"
+    base_a = base_roi_u8[..., 3].astype(np.float32) / 255 if rgba_over else 1.
+    base_luma = .299*base[..., 0] + .587*base[..., 1] + .114*base[..., 2]
+    h_start = float(np.clip(surface_luma_median + highlight_offset, .05, .96))
+    h_end = min(1., h_start + highlight_span)
+    spec = smoothstep(h_start, h_end, base_luma) * base_a
+    alpha = np.clip(premul_rgba[..., 3], 0, 1)
+    ink = np.divide(premul_rgba[..., :3], alpha[..., None], out=np.zeros_like(base),
+                    where=alpha[..., None] > 0)
+    ink = np.clip(ink, 0, 1)
+    eff_alpha = alpha * (opacity * (1 - highlight_knockout * spec)) * vis_mask
+    layers = [(ink, eff_alpha, ink_mode)]
+    if opacity and halo_strength and halo_radius:
+        visible_alpha = alpha * vis_mask
+        ring = np.maximum(0, blur_working_pixels(visible_alpha, halo_radius) - visible_alpha)
+        halo_a = np.clip(ring * halo_strength * opacity * vis_mask * (1 - .5*spec), 0, 1) * base_a
+        tint = np.asarray(halo_color, dtype=np.float32)
+        layers.append((srgb_to_linear(tint) if blend_space == "linear" else tint, halo_a, "multiply"))
+    if opacity and ink_mode == "emissive" and emissive_glow:
+        glow = blur_working_pixels(premul_rgba[..., :3] * vis_mask[..., None], emissive_glow_radius)
+        glow = np.clip(glow * (emissive_glow * opacity * vis_mask * (1 - .7*spec))[..., None], 0, 1)
+        glow_a = np.max(glow, axis=-1)
+        color = np.divide(glow, glow_a[..., None], out=np.zeros_like(glow), where=glow_a[..., None] > 0)
+        layers.append((color, glow_a, "screen"))
 
-    base_luma = 0.299 * base_f[..., 0] + 0.587 * base_f[..., 1] + 0.114 * base_f[..., 2]
-    h_start = min(0.96, max(0.72, surface_luma_median + highlight_offset))
-    h_end = min(0.998, h_start + max(0.02, highlight_span))
-    spec = smoothstep(h_start, h_end, base_luma)
+    final_mask = np.zeros_like(alpha)
+    for _, coverage, _ in layers:
+        validate_mask(coverage)
+        final_mask += (1 - final_mask) * coverage
+    validate_mask(final_mask)
 
-    eff_alpha = alpha * opacity * (1.0 - highlight_knockout * spec) * vis_mask
-    eff_alpha = np.where(eff_alpha < 1.5e-3, 0.0, eff_alpha)
-
-    if blend_space == "linear":
-        b_work = srgb_to_linear(base_f)
-        i_work = srgb_to_linear(ink_rgb)
-    else:
-        b_work = base_f
-        i_work = ink_rgb
-
-    if ink_mode == "normal":
-        blended = i_work
-    elif ink_mode == "multiply":
-        blended = b_work * i_work
-    elif ink_mode == "softlight":
-        d = np.where(
-            b_work <= 0.25,
-            ((16.0 * b_work - 12.0) * b_work + 4.0) * b_work,
-            np.sqrt(np.clip(b_work, 0.0, 1.0)),
-        )
-        blended = np.where(
-            i_work <= 0.5,
-            b_work - (1.0 - 2.0 * i_work) * b_work * (1.0 - b_work),
-            b_work + (2.0 * i_work - 1.0) * (d - b_work),
-        )
-    elif ink_mode == "emissive":
-        blended = b_work * i_work
-    else:
-        raise ValueError(f"Unsupported ink mode: {ink_mode}")
-
-    a3 = eff_alpha[..., None]
-    out_work = b_work * (1.0 - a3) + blended * a3
-
-    final_mask = eff_alpha.copy()
-    if halo_strength > 0.0 and halo_radius > 0.0:
-        a_img = Image.fromarray(np.clip(alpha * 255.0, 0, 255).astype(np.uint8), mode="L")
-        halo_a = np.asarray(a_img.filter(ImageFilter.GaussianBlur(radius=halo_radius)), dtype=np.float32) / 255.0
-        halo_a = np.clip(halo_a - alpha, 0.0, 1.0) * halo_strength * vis_mask * (1.0 - 0.5 * spec)
-        halo_a = np.where(halo_a < 2e-3, 0.0, halo_a)
-        warm_tint = np.array([1.0, 0.72, 0.80], dtype=np.float32)
-        if blend_space == "linear":
-            warm_tint = srgb_to_linear(warm_tint)
-        out_work = out_work * (1.0 - halo_a[..., None]) + (out_work * warm_tint) * halo_a[..., None]
-        final_mask = np.maximum(final_mask, halo_a)
-
-    if ink_mode == "emissive" and emissive_glow > 0.0:
-        glow_src = Image.fromarray(np.clip(premul_rgba[..., :3] * 255.0, 0, 255).astype(np.uint8), mode="RGB")
-        glow_blur = np.asarray(glow_src.filter(ImageFilter.GaussianBlur(radius=3.5)), dtype=np.float32) / 255.0
-        if blend_space == "linear":
-            glow_blur = srgb_to_linear(glow_blur)
-        glow_att = emissive_glow * vis_mask[..., None] * (1.0 - 0.7 * spec[..., None])
-        glow_term = glow_blur * glow_att
-        glow_active = np.max(glow_term, axis=-1) > 2e-3
-        out_work = np.where(
-            glow_active[..., None],
-            1.0 - (1.0 - out_work) * (1.0 - np.clip(glow_term, 0.0, 1.0)),
-            out_work,
-        )
-        final_mask = np.maximum(final_mask, np.where(glow_active, np.max(glow_term, axis=-1), 0.0))
-
-    out_srgb = linear_to_srgb(out_work) if blend_space == "linear" else np.clip(out_work, 0.0, 1.0)
-    out_u8 = np.rint(out_srgb * 255.0).astype(np.uint8)
-
-    untouched = final_mask <= 0.0
-    out_u8 = np.where(untouched[..., None], base_roi_u8, out_u8)
-
-    spec_ink = (alpha > 0.25) & (spec > 0.3)
-    highlight_residual = float(np.mean(eff_alpha[spec_ink])) if np.any(spec_ink) else 0.0
-
-    return out_u8, final_mask, {
+    rgb = srgb_to_linear(base) if blend_space == "linear" else base
+    dest_a = base_a[..., None] if rgba_over else 1.
+    for color, coverage, mode in layers:
+        if mode == "multiply":
+            blended = rgb * color
+        elif mode == "softlight":
+            d = np.where(rgb <= .25, ((16*rgb - 12)*rgb + 4)*rgb, np.sqrt(rgb))
+            blended = np.where(color <= .5, rgb - (1 - 2*color)*rgb*(1 - rgb),
+                               rgb + (2*color - 1)*(d - rgb))
+        elif mode == "screen":
+            blended = 1 - (1 - rgb)*(1 - color)
+        else:  # Normal paint and the luminous core.
+            blended = color
+        a = coverage[..., None]
+        if rgba_over:
+            next_a = a + dest_a*(1 - a)
+            premul = a*((1 - dest_a)*color + dest_a*blended) + (1 - a)*dest_a*rgb
+            rgb = np.divide(premul, next_a, out=np.zeros_like(rgb), where=next_a > 0)
+            dest_a = next_a
+        else:
+            rgb = (1 - a)*rgb + a*blended
+    srgb = linear_to_srgb(rgb) if blend_space == "linear" else np.clip(rgb, 0, 1)
+    out = base_roi_u8.copy()
+    out[..., :3] = np.rint(srgb * 255).astype(np.uint8)
+    if rgba_over:
+        out[..., 3:4] = np.rint(dest_a * 255).astype(np.uint8)
+    out[final_mask == 0] = base_roi_u8[final_mask == 0]
+    spec_ink = (alpha > .25) & (spec > .3)
+    return out, final_mask, {
+        "highlight_reference_luma": surface_luma_median,
         "highlight_luma_range": [round(h_start, 4), round(h_end, 4)],
-        "highlight_residual": round(highlight_residual, 4),
+        "highlight_residual": round(float(np.mean(eff_alpha[spec_ink])), 4) if np.any(spec_ink) else 0.,
     }
 
 
@@ -512,12 +656,12 @@ def render_grid_overlay(
 ) -> Image.Image:
     x0, y0, x1, y1 = roi
     ch, cw = y1 - y0, x1 - x0
-    img = Image.fromarray(base_roi_u8, mode="RGB").resize((cw * scale, ch * scale), Image.Resampling.NEAREST)
+    img = Image.fromarray(base_roi_u8).resize((cw * scale, ch * scale), Image.Resampling.NEAREST)
     draw = ImageDraw.Draw(img)
 
     def to_px(ux: np.ndarray, vy: np.ndarray) -> list[tuple[float, float]]:
         xr, yr, fc = forward_project(ux, vy, **proj_kw)
-        return [((float(x) - x0) * scale, (float(y) - y0) * scale) for x, y, c in zip(xr, yr, fc) if c > 0.05]
+        return [((float(x) - x0) * scale, (float(y) - y0) * scale) for x, y, c in zip(xr, yr, fc) if c > 0]
 
     samples = np.linspace(-1.0, 1.0, 65, dtype=np.float32)
     for v_val in (-1.0, -0.5, 0.0, 0.5, 1.0):
@@ -554,11 +698,23 @@ def build_four_panel_preview(
     ch, cw = y1 - y0, x1 - x0
     pw, ph = cw * scale, ch * scale
 
-    p1_arr = base_roi_u8.copy().astype(np.float32)
+    if base_roi_u8.shape[2] == 4 or comp_roi_u8.shape[2] == 4:
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        gray = np.where((xx // 8 + yy // 8) % 2, 192, 216).astype(np.uint8)
+        checker = Image.fromarray(gray).convert("RGB")
+
+        def on_checker(pixels):
+            if pixels.shape[2] == 3:
+                return pixels
+            im = Image.fromarray(pixels)
+            return np.asarray(Image.composite(im.convert("RGB"), checker, im.getchannel("A")))
+
+        base_roi_u8, comp_roi_u8 = on_checker(base_roi_u8), on_checker(comp_roi_u8)
+    p1_arr = base_roi_u8.astype(np.float32)
     surf_mask = surface_info["surface_mask"]
     if surface_info["surface_mode"] == "skin":
         p1_arr[~surf_mask] = p1_arr[~surf_mask] * 0.55 + np.array([20.0, 40.0, 90.0]) * 0.45
-    p1 = Image.fromarray(np.clip(p1_arr, 0, 255).astype(np.uint8), mode="RGB").resize((pw, ph), Image.Resampling.NEAREST)
+    p1 = Image.fromarray(np.clip(p1_arr, 0, 255).astype(np.uint8)).resize((pw, ph), Image.Resampling.NEAREST)
     d1 = ImageDraw.Draw(p1)
 
     step = 20 if max(cw, ch) <= 320 else 50
@@ -587,16 +743,16 @@ def build_four_panel_preview(
             d1.line([(0, ly), (pw, ly)], fill=(255, 120, 40), width=2)
 
     for poly in occluders:
-        pts = [((pt[0] - x0) * scale, (pt[1] - y0) * scale) for pt in poly]
+        pts = [((x - x0) * scale, (y - y0) * scale) for x, y in clip_polygon(poly, roi, 4)]
         if len(pts) >= 3:
             d1.polygon(pts, outline=(255, 60, 60))
 
     p2 = render_grid_overlay(comp_roi_u8, roi, proj_kw, scale=scale)
-    alpha_u8 = np.clip(final_mask * 255.0, 0, 255).astype(np.uint8)
-    p3 = Image.fromarray(np.stack([alpha_u8, alpha_u8, alpha_u8], axis=-1), mode="RGB").resize(
+    alpha_u8 = mask_bytes(final_mask)
+    p3 = Image.fromarray(np.stack([alpha_u8, alpha_u8, alpha_u8], axis=-1)).resize(
         (pw, ph), Image.Resampling.NEAREST
     )
-    p4 = Image.fromarray(comp_roi_u8, mode="RGB").resize((pw, ph), Image.Resampling.NEAREST)
+    p4 = Image.fromarray(comp_roi_u8).resize((pw, ph), Image.Resampling.NEAREST)
 
     pad = 8
     header = 24
@@ -615,163 +771,288 @@ def build_four_panel_preview(
     return canvas
 
 
-def run_decal(params: dict[str, Any], mode: str) -> dict[str, Any]:
-    original_path = Path(params["original"])
-    decal_raw = params.get("decal")
-    if not decal_raw:
-        raise ValueError("Missing required parameter: decal")
-    decal_path = Path(decal_raw)
-    out_path = Path(params["out"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+# Defaults are applied after CLI overrides so explicit false/zero values survive replay.
+DEFAULTS = dict(surface="generic", anchor_index=0, dx_frac=0., dy_frac=0., width_frac=.55,
+                yaw=0., pitch=0., roll=0., bulge=.30, v_bulge=.04, focal_mult=8., supersample=4,
+                ink="multiply", blend_space="srgb", base_alpha_mode="source-over", opacity=.88,
+                highlight_knockout=.40, highlight_offset=.04, highlight_span=.08, halo_strength=0.,
+                halo_radius=2.5, halo_color=(1., 1., 1.), emissive_glow=.55, emissive_glow_radius=3.5,
+                occluder_feather=1.5, clip_to_surface=False, allow_out_of_range=False, preview_scale=3)
+CHOICES = dict(surface=("generic", "skin"), ink=("multiply", "softlight", "normal", "emissive"),
+               blend_space=("srgb", "linear"), base_alpha_mode=("source-over", "preserve"))
 
-    surface_raw = str(params.get("surface", "generic"))
-    surface_mode = "skin" if surface_raw in ("skin", "abdomen") else "generic"
-    yaw_deg = float(params.get("yaw", 0.0))
-    pitch_deg = float(params.get("pitch", 0.0))
-    roll_deg = float(params.get("roll", 0.0))
-    bulge = float(params.get("bulge", 0.30))
-    v_bulge = float(params.get("v_bulge", 0.04))
-    focal_mult = float(params.get("focal_mult", 8.0))
-    supersample = int(params.get("supersample", 4))
-    opacity = float(params.get("opacity", 0.88))
-    ink_mode = str(params.get("ink", "multiply"))
-    blend_space = str(params.get("blend_space", "srgb"))
-    highlight_knockout = float(params.get("highlight_knockout", 0.40))
-    highlight_offset = float(params.get("highlight_offset", 0.04))
-    highlight_span = float(params.get("highlight_span", 0.08))
-    halo_strength = float(params.get("halo_strength", 0.0))
-    halo_radius = float(params.get("halo_radius", 2.5))
-    emissive_glow = float(params.get("emissive_glow", 0.55))
-    occluder_feather = float(params.get("occluder_feather", 1.5))
-    occluders = params.get("occluders", []) or []
-    visible_mask_path = params.get("visible_mask")
-    clip_to_surface = bool(params.get("clip_to_surface", False))
-    allow_out_of_range = bool(params.get("allow_out_of_range", False))
 
-    pose_violations = []
-    if abs(yaw_deg) > MAX_YAW_DEG:
-        pose_violations.append(f"|yaw|={abs(yaw_deg):.1f} > {MAX_YAW_DEG}")
-    if abs(pitch_deg) > MAX_PITCH_DEG:
-        pose_violations.append(f"|pitch|={abs(pitch_deg):.1f} > {MAX_PITCH_DEG}")
-    if abs(roll_deg) > MAX_ROLL_DEG:
-        pose_violations.append(f"|roll|={abs(roll_deg):.1f} > {MAX_ROLL_DEG}")
-    if pose_violations and not allow_out_of_range:
+def finite_number(value, name, *, integer=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    if integer and int(value) != value:
+        raise ValueError(f"{name} must be an integer")
+    return int(value) if integer else float(value)
+
+
+def vector(value, name, size, *, integer=False):
+    if not isinstance(value, (list, tuple)) or len(value) != size:
+        raise ValueError(f"{name} must have {size} coordinates")
+    return [finite_number(v, name, integer=integer) for v in value]
+
+
+def validate_options(options):
+    allowed = DEFAULTS.keys() | {"original", "decal", "out", "json_out", "mask_out", "crop_out",
+                                 "roi", "center", "width_px", "occluders", "visible_mask"}
+    unknown = options.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown recipe option(s): {', '.join(sorted(unknown))}")
+    p = DEFAULTS | options
+    for name, default in DEFAULTS.items():
+        if isinstance(default, bool):
+            if not isinstance(p[name], bool):
+                raise ValueError(f"{name} must be a boolean")
+        elif isinstance(default, (float, int)):
+            p[name] = finite_number(p[name], name, integer=isinstance(default, int))
+    if p.get("width_px") is not None:
+        p["width_px"] = finite_number(p["width_px"], "width_px")
+        if p["width_px"] <= 0:
+            raise ValueError("width_px must be positive")
+    for key in ("width_frac", "highlight_span"):
+        if p[key] <= 0:
+            raise ValueError(f"{key} must be positive")
+    for key in ("bulge", "halo_strength", "halo_radius", "emissive_glow", "emissive_glow_radius",
+                "occluder_feather", "anchor_index"):
+        if p[key] < 0:
+            raise ValueError(f"{key} must be nonnegative")
+    for key in ("opacity", "highlight_knockout"):
+        if not 0 <= p[key] <= 1:
+            raise ValueError(f"{key} must be within [0, 1]")
+    for key in ("supersample", "preview_scale"):
+        if not 1 <= p[key] <= 16:
+            raise ValueError(f"{key} must be within [1, 16]")
+    for key in ("halo_radius", "emissive_glow_radius", "occluder_feather"):
+        if p[key] > 512:
+            raise ValueError(f"{key} must be at most 512 pixels")
+    if not 0.1 <= p["focal_mult"] <= 1e6:
+        raise ValueError("focal_mult must be within [0.1, 1000000]")
+    for key, choices in CHOICES.items():
+        if p[key] not in choices:
+            raise ValueError(f"{key} must be one of {choices}")
+    for key, n in (("roi", 4), ("center", 2), ("halo_color", 3)):
+        if key == "halo_color" or p.get(key) is not None:
+            p[key] = vector(p[key], key, n, integer=key == "roi")
+    if not all(0 <= c <= 1 for c in p["halo_color"]):
+        raise ValueError("halo_color components must be within [0, 1]")
+    polygons = p.get("occluders", [])
+    if not isinstance(polygons, (list, tuple)):
+        raise ValueError("occluders must be a list of polygons")
+    p["occluders"] = []
+    for poly in polygons:
+        if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+            raise ValueError("Each occluder must have at least three points")
+        p["occluders"].append([vector(point, "occluder point", 2) for point in poly])
+    return p
+
+
+OUTPUT_PATH_KEYS = ("out", "json_out", "mask_out", "crop_out")
+
+
+def check_output_components(path):
+    if os.name == "nt":
+        for part in path.parts:
+            if part not in (path.anchor, "..") and (part.endswith((".", " ")) or ":" in part):
+                raise ValueError(f"Invalid Windows output path component: {part!r}")
+
+
+def resolve_paths(p, mode, recipe_path):
+    if mode not in ("preview", "render"):
+        raise ValueError(f"Unknown decal mode: {mode}")
+    for key in ("original", "decal", "out"):
+        if not p.get(key):
+            raise ValueError(f"Missing --{key} (or provide it in the recipe)")
+    paths = {}
+    if recipe_path is not None:
+        paths["recipe"] = Path(recipe_path).resolve()
+    for key in ("original", "decal", "visible_mask", "out", "json_out", "mask_out", "crop_out"):
+        if p.get(key) is None:
+            continue
+        if not isinstance(p[key], (str, Path)) or not str(p[key]).strip():
+            raise ValueError(f"{key} must be a path")
+        path = Path(p[key]).expanduser()
+        if key in OUTPUT_PATH_KEYS:
+            check_output_components(path)
+        paths[key] = path.resolve()
+    if "json_out" not in paths:
+        paths["json_out"] = paths["out"].with_suffix(".json").resolve()
+    for key in OUTPUT_PATH_KEYS:
+        if key not in paths:
+            continue
+        path = paths[key]
+        check_output_components(path)
+        for other, target in paths.items():
+            if other != key and (target == path or (target.exists() and path.exists() and path.samefile(target))):
+                raise ValueError(f"{key} aliases {other}: {path}")
+            if target in path.parents or path in target.parents:
+                raise ValueError(f"Conflicting file and directory paths for {key} and {other}")
+        if (key in ("mask_out", "crop_out") or (mode == "render" and key == "out")) and path.suffix.lower() != ".png":
+            raise ValueError(f"{key} requires lossless PNG (.png)")
+        if path.is_dir():
+            raise ValueError(f"{key} is a directory: {path}")
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            raise ValueError(f"{key} has a parent that is not a directory: {path}")
+    if mode == "preview":
+        preview_format = Image.registered_extensions().get(paths["out"].suffix.lower())
+        if preview_format not in {"PNG", "JPEG", "WEBP", "BMP", "TIFF"} or preview_format not in Image.SAVE:
+            raise ValueError("Preview output requires PNG, JPEG, WebP, BMP or TIFF")
+    return paths
+
+
+@contextmanager
+def output_transaction(input_paths=()):
+    previous = {}
+    created_dirs = []
+
+    def ensure_directory(directory):
+        if directory.is_dir():
+            return
+        if directory != directory.parent:
+            ensure_directory(directory.parent)
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            if not directory.is_dir():
+                raise
+        else:
+            created_dirs.append(directory)
+
+    def prepare(path):
+        ensure_directory(path.parent)
+        if path.exists():
+            for other in (*input_paths, *previous):
+                if other.exists() and path.samefile(other):
+                    raise ValueError(f"Output path {path} aliases {other}")
+            previous[path] = (path.stat(), path.read_bytes())
+        else:
+            previous[path] = None
+        return path
+
+    try:
+        yield prepare
+    except BaseException as error:
+        failed = []
+        for path, snapshot in reversed(previous.items()):
+            try:
+                if snapshot is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    identity, data = snapshot
+                    # A replaced output can now be a link to an input or another output.
+                    if path.is_symlink() or (path.exists() and not os.path.samestat(identity, path.stat())):
+                        path.unlink()
+                    if not path.exists() or path.read_bytes() != data:
+                        path.write_bytes(data)
+            except OSError as exc:
+                failed.append(str(exc))
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                failed.append(str(exc))
+        if failed:
+            raise OSError(f"{error}. Could not restore outputs: {', '.join(failed)}") from error
+        raise
+
+
+def run_decal(params: dict[str, Any], mode: str, *, recipe_path=None) -> dict[str, Any]:
+    p = validate_options(params)
+    paths = resolve_paths(p, mode, recipe_path)
+    original_path, decal_path, out_path = paths["original"], paths["decal"], paths["out"]
+    surface_mode = p["surface"]
+    anchor_idx = p["anchor_index"]
+    occluders = p["occluders"]
+    pose_violations = [f"|{key}|={abs(p[key]):.1f} > {limit}"
+                       for key, limit in (("yaw", MAX_YAW_DEG), ("pitch", MAX_PITCH_DEG), ("roll", MAX_ROLL_DEG))
+                       if abs(p[key]) > limit]
+    if pose_violations and not p["allow_out_of_range"]:
         return {
-            "status": "pose_out_of_range",
-            "violations": pose_violations,
-            "suggest": ["Pose exceeds 2D parametric cylinder gate; escalate to a 3D mesh decal backend."],
+            "status": "pose_out_of_range", "violations": pose_violations,
+            "suggest": ["Pose exceeds the parametric cylinder gate. Consider a 3D mesh."],
         }
-
-    base_im = Image.open(original_path)
-    orig_mode = base_im.mode
-    if orig_mode not in ("RGB", "RGBA"):
-        raise ValueError(f"Original image must be RGB or RGBA, got {orig_mode}")
-    base_rgb = np.asarray(base_im.convert("RGB"), dtype=np.uint8)
-    full_h, full_w = base_rgb.shape[:2]
-
-    roi_raw = params.get("roi")
-    if roi_raw is None:
-        roi = [0, 0, full_w, full_h]
-    else:
-        if len(roi_raw) != 4:
-            raise ValueError("roi must be [x0, y0, x1, y1]")
-        x0 = max(0, min(full_w - 1, int(roi_raw[0])))
-        y0 = max(0, min(full_h - 1, int(roi_raw[1])))
-        x1 = max(x0 + 1, min(full_w, int(roi_raw[2])))
-        y1 = max(y0 + 1, min(full_h, int(roi_raw[3])))
-        roi = [x0, y0, x1, y1]
+    original_bytes = original_path.read_bytes()
+    with Image.open(io.BytesIO(original_bytes)) as im:
+        check_image_format(im, "original")
+        orig_mode = im.mode
+        base = np.array(im)
+        metadata = {k: im.info[k] for k in ("icc_profile", "exif", "dpi") if k in im.info}
+        orientation = im.getexif().get(274)
+        if "exif" not in metadata and im.getexif():
+            metadata["exif"] = im.getexif().tobytes()
+    full_h, full_w = base.shape[:2]
+    roi = p.get("roi") or [0, 0, full_w, full_h]
     x0, y0, x1, y1 = roi
-    ch, cw = y1 - y0, x1 - x0
+    if not (0 <= x0 < x1 <= full_w and 0 <= y0 < y1 <= full_h):
+        raise ValueError(f"roi {roi} must be non-empty and within the {full_w} x {full_h} canvas")
 
-    pre_decal, decal_meta = load_tight_decal(decal_path)
-    surface_info = analyze_surface(base_rgb, roi, surface_mode)
+    decal_bytes = decal_path.read_bytes()
+    pre_decal, decal_meta = load_tight_decal(io.BytesIO(decal_bytes), blend_space=p["blend_space"])
+    visible_base = base[..., 3] > 0 if orig_mode == "RGBA" and p["base_alpha_mode"] == "source-over" else None
+    surface_info = analyze_surface(base[..., :3], roi, surface_mode, visible_base)
+    width_px = p.get("width_px")
+    if width_px is None:
+        width_px = max(24., surface_info["span_width_px"] * p["width_frac"])
+    ink_w, ink_h = decal_meta["ink_wh"]
+    w_half = width_px * .5
+    h_half = w_half / (ink_w / max(1, ink_h))
 
-    if params.get("width_px") is not None:
-        width_px = float(params["width_px"])
-    else:
-        width_frac = float(params.get("width_frac", 0.55))
-        width_px = max(24.0, surface_info["span_width_px"] * width_frac)
-
-    w_half = width_px * 0.5
-    h_half = w_half / float(decal_meta["aspect"])
-
-    anchor_idx = int(params.get("anchor_index", 0))
-    if params.get("center") is not None:
-        cx, cy = float(params["center"][0]), float(params["center"][1])
+    candidates = surface_info["anchor_candidates"]
+    cand = None
+    if candidates:
+        anchor_idx = min(anchor_idx, len(candidates) - 1)
+        cand = candidates[anchor_idx]
+        surface_info["lower_edge_y"] = cand["lower_edge_y"]
+    if p.get("center") is not None:
+        cx, cy = p["center"]
         center_source = "explicit_center"
-    elif surface_mode == "skin" and surface_info["anchor_candidates"]:
-        cand = surface_info["anchor_candidates"][min(anchor_idx, len(surface_info["anchor_candidates"]) - 1)]
+    elif cand is not None:
         cx = float(cand["x"])
-        lower_y = surface_info["lower_edge_y"] if surface_info["lower_edge_y"] is not None else y1
-        cy = float((cand["y"] + lower_y) * 0.52)
+        cy = cand["y"] + .52 * (cand["lower_edge_y"] - cand["y"])
         center_source = f"auto_anchor_{anchor_idx}"
     else:
-        cx = (x0 + x1) * 0.5
-        cy = (y0 + y1) * 0.5
+        cx, cy = (x0 + x1) * .5, (y0 + y1) * .5
         center_source = "roi_center"
 
-    cx += float(params.get("dx_frac", 0.0)) * width_px
-    cy += float(params.get("dy_frac", 0.0)) * width_px
+    cx += p["dx_frac"] * width_px
+    cy += p["dy_frac"] * width_px
+    proj_kw = dict(w_half=w_half, h_half=h_half, bulge=p["bulge"], v_bulge=p["v_bulge"],
+                   yaw_rad=math.radians(p["yaw"]), pitch_rad=math.radians(p["pitch"]),
+                   roll_rad=math.radians(p["roll"]), focal_mult=p["focal_mult"], cx=cx, cy=cy)
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        premul_roi = project_texture(pre_decal, roi, proj_kw, p["supersample"])
+    vis_mask = rasterize_occluders((full_h, full_w), roi, occluders, paths.get("visible_mask"), p["occluder_feather"])
+    if p["clip_to_surface"] and surface_mode == "skin":
+        surface = Image.fromarray(surface_info["surface_mask"].astype(np.uint8) * 255)
+        if p["occluder_feather"]:
+            surface = surface.filter(ImageFilter.GaussianBlur(p["occluder_feather"]))
+        vis_mask *= np.asarray(surface, dtype=np.float32) / 255
 
-    proj_kw = dict(
-        w_half=w_half,
-        h_half=h_half,
-        bulge=bulge,
-        v_bulge=v_bulge,
-        yaw_rad=math.radians(yaw_deg),
-        pitch_rad=math.radians(pitch_deg),
-        roll_rad=math.radians(roll_deg),
-        focal_mult=focal_mult,
-        cx=cx,
-        cy=cy,
-    )
-
-    grid_u = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
-    grid_v = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
-    uu, vv = np.meshgrid(grid_u, grid_v)
-    px_g, py_g, fc_g = forward_project(uu, vv, **proj_kw)
-    valid_g = fc_g > 0.05
-    bx0 = max(x0, int(math.floor(float(px_g[valid_g].min()))) - 4)
-    by0 = max(y0, int(math.floor(float(py_g[valid_g].min()))) - 4)
-    bx1 = min(x1, int(math.ceil(float(px_g[valid_g].max()))) + 5)
-    by1 = min(y1, int(math.ceil(float(py_g[valid_g].max()))) + 5)
-
-    premul_roi = np.zeros((ch, cw, 4), dtype=np.float32)
-    if bx1 > bx0 and by1 > by0:
-        bw, bh = bx1 - bx0, by1 - by0
-        ss = max(1, supersample)
-        sub = (np.arange(ss, dtype=np.float32) + 0.5) / ss
-        xs = (np.arange(bx0, bx1, dtype=np.float32)[:, None] + sub[None, :]).reshape(-1)
-        ys = (np.arange(by0, by1, dtype=np.float32)[:, None] + sub[None, :]).reshape(-1)
-        xx, yy = np.meshgrid(xs, ys)
-        u_s, v_s, ok_s = invert_project(xx, yy, **proj_kw)
-        samp = sample_premul_bilinear(pre_decal, u_s, v_s, ok_s)
-        samp = samp.reshape(bh, ss, bw, ss, 4).mean(axis=(1, 3))
-        premul_roi[by0 - y0 : by1 - y0, bx0 - x0 : bx1 - x0] = samp
-
-    vis_mask = rasterize_occluders((full_h, full_w), roi, occluders, visible_mask_path, occluder_feather)
-    if clip_to_surface and surface_mode == "skin":
-        surf_img = Image.fromarray((surface_info["surface_mask"].astype(np.float32) * 255).astype(np.uint8), mode="L")
-        if occluder_feather > 0:
-            surf_img = surf_img.filter(ImageFilter.GaussianBlur(radius=occluder_feather))
-        vis_mask = vis_mask * (np.asarray(surf_img, dtype=np.float32) / 255.0)
-
-    base_roi_u8 = base_rgb[y0:y1, x0:x1]
+    base_roi_u8 = base[y0:y1, x0:x1]
+    reference = surface_info["surface_luma_median"]
+    footprint = premul_roi[..., 3] > 0
+    if surface_mode == "generic":
+        samples = footprint
+        if visible_base is not None:
+            visible = visible_base[y0:y1, x0:x1]
+            samples = footprint & visible
+            if not np.any(samples):
+                samples = visible
+        if np.any(samples):
+            rgb = base_roi_u8[..., :3][samples].astype(np.float32)
+            reference = float(np.median(.299*rgb[:, 0] + .587*rgb[:, 1] + .114*rgb[:, 2]) / 255)
+    surface_info["highlight_reference_luma"] = reference
+    blend_keys = ("blend_space", "base_alpha_mode", "opacity", "highlight_knockout", "highlight_offset",
+                  "highlight_span", "halo_strength", "halo_radius", "halo_color", "emissive_glow", "emissive_glow_radius")
     comp_roi_u8, final_mask, blend_diag = blend_decal_onto_roi(
-        base_roi_u8,
-        premul_roi,
-        vis_mask,
-        surface_luma_median=surface_info["surface_luma_median"],
-        ink_mode=ink_mode,
-        blend_space=blend_space,
-        opacity=opacity,
-        highlight_knockout=highlight_knockout,
-        highlight_offset=highlight_offset,
-        highlight_span=highlight_span,
-        halo_strength=halo_strength,
-        halo_radius=halo_radius,
-        emissive_glow=emissive_glow,
-    )
+        base_roi_u8, premul_roi, vis_mask, surface_luma_median=reference, ink_mode=p["ink"],
+        **{k: p[k] for k in blend_keys})
+    roi_mask = mask_bytes(final_mask)
 
     ink_present = premul_roi[..., 3] > 0.10
     final_present = final_mask > 0.10
@@ -780,7 +1061,7 @@ def run_decal(params: dict[str, Any], mode: str) -> dict[str, Any]:
     occluded_pixels = int(np.count_nonzero(ink_present & (vis_mask < 0.95)))
     occluded_ratio = float(occluded_pixels) / max(1, int(np.count_nonzero(ink_present)))
 
-    ys_f, xs_f = np.where(final_present)
+    ys_f, xs_f = np.where(roi_mask != 0)
     if ys_f.size > 0:
         ink_top_y = int(y0 + ys_f.min())
         ink_bot_y = int(y0 + ys_f.max())
@@ -794,17 +1075,22 @@ def run_decal(params: dict[str, Any], mode: str) -> dict[str, Any]:
 
     anchor_gap_px = None
     lower_clearance_px = None
-    if surface_mode == "skin":
-        if surface_info["anchor_candidates"]:
-            anchor_y = surface_info["anchor_candidates"][min(anchor_idx, len(surface_info["anchor_candidates"]) - 1)]["y"]
-            anchor_gap_px = ink_top_y - anchor_y
+    if rendered_w and surface_mode == "skin":
+        if cand is not None:
+            anchor_gap_px = ink_top_y - cand["y"]
         if surface_info["lower_edge_y"] is not None:
             lower_clearance_px = surface_info["lower_edge_y"] - ink_bot_y
 
     changed = np.any(comp_roi_u8 != base_roi_u8, axis=-1)
-    pixels_changed_outside_alpha = int(np.count_nonzero(changed & (final_mask <= 0.0)))
+    pixels_changed_outside_alpha = int(np.count_nonzero(changed & (roi_mask == 0)))
 
+    if pixels_changed_outside_alpha:
+        raise ValueError("Lossless invariant violated inside the ROI")
     suggest = []
+    if not np.any(footprint):
+        suggest.append("No visible projection in the ROI. Check center, pose and ROI bounds.")
+    if surface_mode == "skin" and not surface_info["skin_detected"]:
+        suggest.append("Skin segmentation found at most 50 pixels. Using ROI luminance; check ROI and surface mode.")
     if surface_mode == "skin":
         if surface_coverage < 0.96 and np.any(final_present):
             suggest.append(
@@ -818,257 +1104,162 @@ def run_decal(params: dict[str, Any], mode: str) -> dict[str, Any]:
             )
     if blend_diag["highlight_residual"] > 0.65:
         suggest.append(f"highlight_residual={blend_diag['highlight_residual']:.3f}: consider increasing highlight_knockout.")
-    if rendered_w < 110:
+    if 0 < rendered_w < 110:
         suggest.append(f"rendered_width_px={rendered_w} is narrow; ultra-fine lines may look thin.")
-
-    resolved_recipe = {
-        "original": str(original_path),
-        "decal": str(decal_path),
-        "surface": surface_mode,
-        "roi": roi,
-        "center": [round(cx, 2), round(cy, 2)],
-        "width_px": round(width_px, 2),
-        "yaw": yaw_deg,
-        "pitch": pitch_deg,
-        "roll": roll_deg,
-        "bulge": bulge,
-        "v_bulge": v_bulge,
-        "focal_mult": focal_mult,
-        "supersample": supersample,
-        "ink": ink_mode,
-        "blend_space": blend_space,
-        "opacity": opacity,
-        "highlight_knockout": highlight_knockout,
-        "highlight_offset": highlight_offset,
-        "highlight_span": highlight_span,
-        "halo_strength": halo_strength,
-        "halo_radius": halo_radius,
-        "emissive_glow": emissive_glow,
-        "occluder_feather": occluder_feather,
-        "occluders": occluders,
-        "visible_mask": visible_mask_path,
-        "clip_to_surface": clip_to_surface,
-    }
-
-    report: dict[str, Any] = {
-        "status": "ok",
-        "command": f"decal {mode}",
-        "center_source": center_source,
-        "decal_meta": decal_meta,
-        "surface_info": {k: v for k, v in surface_info.items() if k != "surface_mask"},
+    resolved_recipe = {k: p[k] for k in DEFAULTS if k not in ("dx_frac", "dy_frac", "width_frac")}
+    resolved_recipe.update(original=str(original_path), decal=str(decal_path), center=[cx, cy], width_px=width_px,
+                           roi=roi, occluders=occluders, visible_mask=str(paths["visible_mask"]) if "visible_mask" in paths else None)
+    report = {
+        "status": "ok", "command": f"decal {mode}", "center_source": center_source,
+        "orig_mode": orig_mode, "exif_orientation": orientation, "has_icc_profile": bool(metadata.get("icc_profile")),
+        "decal_meta": decal_meta, "surface_info": {k: v for k, v in surface_info.items() if k != "surface_mask"},
         "metrics": {
-            "rendered_bbox": [ink_left_x, ink_top_y, ink_right_x + 1, ink_bot_y + 1],
-            "rendered_wh": [rendered_w, rendered_h],
-            "anchor_gap_px": anchor_gap_px,
-            "lower_clearance_px": lower_clearance_px,
-            "surface_coverage": round(surface_coverage, 4),
-            "occluded_ratio": round(occluded_ratio, 4),
-            "pixels_changed_outside_alpha": pixels_changed_outside_alpha,
+            "rendered_bbox": [ink_left_x, ink_top_y, ink_right_x + 1, ink_bot_y + 1] if rendered_w else None,
+            "rendered_wh": [rendered_w, rendered_h], "anchor_gap_px": anchor_gap_px,
+            "lower_clearance_px": lower_clearance_px, "surface_coverage": round(surface_coverage, 4),
+            "occluded_ratio": round(occluded_ratio, 4), "pixels_changed_outside_alpha": pixels_changed_outside_alpha,
             **blend_diag,
         },
-        "suggest": suggest,
-        "recipe": resolved_recipe,
+        "suggest": suggest, "recipe": resolved_recipe, "json_out": str(paths["json_out"]),
     }
-
-    if mode == "preview":
-        panel = build_four_panel_preview(
-            base_roi_u8,
-            comp_roi_u8,
-            final_mask,
-            surface_info,
-            roi,
-            proj_kw,
-            occluders,
-            scale=int(params.get("preview_scale", 3)),
-        )
-        panel.save(out_path)
-        report["preview_path"] = str(out_path)
-    elif mode == "render":
-        full_out = base_rgb.copy()
-        full_out[y0:y1, x0:x1] = comp_roi_u8
-
-        full_mask = np.zeros((full_h, full_w), dtype=np.float32)
-        full_mask[y0:y1, x0:x1] = final_mask
-        full_changed = np.any(full_out != base_rgb, axis=-1)
-        full_outside = int(np.count_nonzero(full_changed & (full_mask <= 0.0)))
-        if full_outside != 0:
-            raise RuntimeError(f"Lossless invariant violated: {full_outside} pixels changed outside ink alpha")
-
-        out_im = Image.fromarray(full_out, mode="RGB")
-        if orig_mode == "RGBA":
-            out_im = out_im.convert("RGBA")
-            out_im.putalpha(base_im.getchannel("A"))
-        out_im.save(out_path)
-
-        report["output_path"] = str(out_path)
-        report["hashes"] = {
-            "original_sha256": sha256_file(original_path),
-            "decal_sha256": sha256_file(decal_path),
-            "output_sha256": sha256_file(out_path),
-        }
-        report["metrics"]["full_pixels_changed_outside_alpha"] = full_outside
-        report["metrics"]["total_pixels_modified"] = int(np.count_nonzero(full_changed))
-
-        if params.get("mask_out"):
-            mask_path = Path(params["mask_out"])
-            mask_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.fromarray(np.clip(full_mask * 255.0, 0, 255).astype(np.uint8), mode="L").save(mask_path)
-            report["mask_out"] = str(mask_path)
-        if params.get("crop_out"):
-            crop_path = Path(params["crop_out"])
-            crop_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.fromarray(comp_roi_u8, mode="RGB").save(crop_path)
-            report["crop_out"] = str(crop_path)
-    else:
-        raise ValueError(f"Unknown decal mode: {mode}")
-
-    json_out = Path(params["json_out"]) if params.get("json_out") else out_path.with_suffix(".json")
-    json_out.parent.mkdir(parents=True, exist_ok=True)
-    json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    report["json_out"] = str(json_out)
+    input_paths = tuple(path for key, path in paths.items() if key not in OUTPUT_PATH_KEYS)
+    with output_transaction(input_paths) as prepare:
+        if mode == "preview":
+            panel = build_four_panel_preview(base_roi_u8, comp_roi_u8, final_mask, surface_info,
+                                             roi, proj_kw, occluders, scale=p["preview_scale"])
+            panel.save(prepare(out_path))
+            report["preview_path"] = str(out_path)
+        else:
+            hashes = {"original_sha256": hashlib.sha256(original_bytes).hexdigest(),
+                      "decal_sha256": hashlib.sha256(decal_bytes).hexdigest()}
+            full_out = base.copy()
+            full_out[y0:y1, x0:x1] = comp_roi_u8
+            full_mask = np.zeros((full_h, full_w), np.uint8)
+            full_mask[y0:y1, x0:x1] = roi_mask
+            Image.fromarray(full_out).save(prepare(out_path), format="PNG", **metadata)
+            output_bytes = out_path.read_bytes()
+            hashes["output_sha256"] = hashlib.sha256(output_bytes).hexdigest()
+            with Image.open(io.BytesIO(output_bytes)) as saved:
+                if saved.format != "PNG" or saved.mode != orig_mode or saved.size != (full_w, full_h):
+                    raise ValueError("Lossless audit failed: PNG format, dimensions or channels changed")
+                disk_pixels = np.asarray(saved)
+            del output_bytes
+            changed = np.any(disk_pixels != base, axis=-1)
+            outside = int(np.count_nonzero(changed & (full_mask == 0)))
+            if outside or not np.array_equal(disk_pixels, full_out):
+                raise ValueError(f"Lossless disk audit failed: {outside} pixels changed outside effective alpha")
+            report["metrics"].update(full_pixels_changed_outside_alpha=outside,
+                                     total_pixels_modified=int(np.count_nonzero(changed)))
+            report.update(output_path=str(out_path), hashes=hashes)
+            for key, array in (("mask_out", full_mask), ("crop_out", comp_roi_u8)):
+                if key in paths:
+                    Image.fromarray(array).save(prepare(paths[key]), format="PNG")
+                    report[key] = str(paths[key])
+        content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+        prepare(paths["json_out"]).write_text(content + "\n", encoding="utf-8", newline="\r\n")
+        if mode == "render":
+            for key, path in paths.items():
+                if key != "out" and out_path.samefile(path):
+                    raise ValueError(f"Audited PNG aliases {key}: {path}")
+            if sha256_file(out_path) != hashes["output_sha256"]:
+                raise ValueError("Audited PNG changed after writing sidecars")
     return report
 
 
-def parse_occluder_arg(raw: str) -> list[list[float]]:
-    pts = []
-    for pair in raw.split(";"):
-        pair = pair.strip()
-        if not pair:
-            continue
-        x_s, y_s = pair.split(",")
-        pts.append([float(x_s), float(y_s)])
-    if len(pts) < 3:
-        raise argparse.ArgumentTypeError("occluder polygon must have at least 3 'x,y' points separated by ';'")
-    return pts
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
 
 
-def _add_decal_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--recipe", type=Path, help="Optional JSON recipe (CLI flags override recipe fields)")
-    parser.add_argument("--original", type=str, help="Original base PNG path")
-    parser.add_argument("--decal", type=str, help="Transparent RGBA decal/logo PNG path")
-    parser.add_argument("--surface", choices=["generic", "skin", "abdomen"], help="Surface analysis mode (default: generic)")
-    parser.add_argument("--out", type=str, required=True, help="Output PNG path")
-    parser.add_argument("--json-out", type=str, help="Optional JSON report path")
-    parser.add_argument("--roi", type=int, nargs=4, metavar=("X0", "Y0", "X1", "Y1"))
-    parser.add_argument("--center", type=float, nargs=2, metavar=("CX", "CY"))
-    parser.add_argument("--anchor-index", type=int)
-    parser.add_argument("--dx-frac", type=float)
-    parser.add_argument("--dy-frac", type=float)
-    parser.add_argument("--width-px", type=float)
-    parser.add_argument("--width-frac", type=float)
-    parser.add_argument("--yaw", type=float)
-    parser.add_argument("--pitch", type=float)
-    parser.add_argument("--roll", type=float)
-    parser.add_argument("--bulge", type=float)
-    parser.add_argument("--v-bulge", type=float)
-    parser.add_argument("--focal-mult", type=float)
-    parser.add_argument("--supersample", type=int)
-    parser.add_argument("--ink", choices=["multiply", "softlight", "emissive", "normal"])
-    parser.add_argument("--blend-space", choices=["srgb", "linear"])
-    parser.add_argument("--opacity", type=float)
-    parser.add_argument("--highlight-knockout", type=float)
-    parser.add_argument("--highlight-offset", type=float)
-    parser.add_argument("--highlight-span", type=float)
-    parser.add_argument("--halo-strength", type=float)
-    parser.add_argument("--halo-radius", type=float)
-    parser.add_argument("--emissive-glow", type=float)
-    parser.add_argument("--occluder", action="append", type=parse_occluder_arg, help="Polygon 'x1,y1;x2,y2;x3,y3;...'")
-    parser.add_argument("--occluder-feather", type=float)
-    parser.add_argument("--visible-mask", type=str)
-    parser.add_argument("--clip-to-surface", action="store_true", default=None)
-    parser.add_argument("--allow-out-of-range", action="store_true", default=None)
+def parse_occluder_arg(raw):
+    points = [pair.split(",") for pair in raw.split(";") if pair.strip()]
+    if len(points) < 3 or any(len(point) != 2 for point in points):
+        raise argparse.ArgumentTypeError("occluder requires three or more x,y points separated by ';'")
+    return [[float(x), float(y)] for x, y in points]
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _add_decal_common_args(parser):
+    parser.add_argument("--recipe", type=Path, help="Read raw options or the recipe in a previous JSON report")
+    parser.add_argument("--original", help="8-bit RGB/RGBA base image")
+    parser.add_argument("--decal", help="8-bit RGB/RGBA decal, cropped to its ink")
+    parser.add_argument("--out", help="Output path, required on the CLI or in the recipe (render: PNG)")
+    parser.add_argument("--json-out", help="Report path (default: output path with .json suffix)")
+    parser.add_argument("--roi", type=int, nargs=4, metavar=("X0", "Y0", "X1", "Y1"),
+                        help="Half-open box inside original (default: full canvas)")
+    parser.add_argument("--center", type=float, nargs=2, metavar=("CX", "CY"),
+                        help="Full-image center (default: skin anchor or ROI midpoint)")
+    parser.add_argument("--width-px", type=float, help="Flat ink width in pixels (default: derive from --width-frac)")
+    numeric_help = {
+        "anchor_index": "Zero-based skin anchor, clamped to last available",
+        "dx_frac": "Horizontal offset in resolved widths", "dy_frac": "Vertical offset in resolved widths",
+        "width_frac": "Fraction of estimated span, with 24 px minimum for derived widths",
+        "yaw": "Yaw in degrees, gate +/-35", "pitch": "Pitch in degrees, gate +/-25",
+        "roll": "Clockwise image rotation in degrees, gate +/-30",
+        "bulge": "Horizontal circular arc: half-angle = bulge * 90 degrees",
+        "v_bulge": "Vertical parabolic depth in half-heights", "focal_mult": "Focal length in half-widths [0.1,1000000]",
+        "supersample": "Samples per output axis [1,16]", "opacity": "Overall opacity [0,1], including effects",
+        "highlight_knockout": "Highlight attenuation [0,1]", "highlight_offset": "Offset from reference luma",
+        "highlight_span": "Positive luma transition span", "halo_strength": "Outer multiplicative tint strength",
+        "halo_radius": "Halo blur radius in pixels [0,512]", "emissive_glow": "Emissive screen glow strength",
+        "emissive_glow_radius": "Glow blur radius in pixels [0,512]", "occluder_feather": "Visibility blur radius in pixels [0,512]",
+    }
+    for key, description in numeric_help.items():
+        default = DEFAULTS[key]
+        parser.add_argument("--" + key.replace("_", "-"), type=type(default),
+                            help=f"{description} (default: {default})")
+    for key, choices in CHOICES.items():
+        parser.add_argument("--" + key.replace("_", "-"), choices=choices, help=f"Default: {DEFAULTS[key]}")
+    parser.add_argument("--halo-color", type=lambda s: [float(v) for v in s.split(",")], metavar="R,G,B",
+                        help="Multiplicative tint in sRGB [0,1] (default: 1,1,1)")
+    parser.add_argument("--occluder", action="append", type=parse_occluder_arg,
+                        help="Hidden polygon 'x1,y1;x2,y2;x3,y3;...' (repeatable)")
+    parser.add_argument("--visible-mask", help="Full-image or ROI visibility mask (default: all visible)")
+    parser.add_argument("--clip-to-surface", action=argparse.BooleanOptionalAction, default=None,
+                        help="Apply the detected skin mask (default: off)")
+    parser.add_argument("--allow-out-of-range", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override pose gate (default: off)")
+
+
+def build_parser():
+    parser = JsonArgumentParser(description=__doc__)
     top = parser.add_subparsers(dest="module", required=True)
-
-    p_decal = top.add_parser("decal", help="Curved-surface perspective decal placement (preview / render)")
-    decal_sub = p_decal.add_subparsers(dest="action", required=True)
-
-    p_prev = decal_sub.add_parser("preview", help="Generate 2x2 diagnostic preview + JSON metrics")
-    _add_decal_common_args(p_prev)
-    p_prev.add_argument("--preview-scale", type=int, default=3)
-
-    p_rend = decal_sub.add_parser("render", help="Render full-resolution lossless PNG + audit JSON")
-    _add_decal_common_args(p_rend)
-    p_rend.add_argument("--mask-out", type=str, help="Optional full-canvas effective alpha mask PNG")
-    p_rend.add_argument("--crop-out", type=str, help="Optional 1x ROI crop PNG for close inspection")
-
+    decal = top.add_parser("decal", help="Curved-surface decal placement")
+    actions = decal.add_subparsers(dest="action", required=True)
+    preview = actions.add_parser("preview", help="2x2 diagnostic sheet and JSON report")
+    render = actions.add_parser("render", help="Full-resolution lossless PNG and disk audit")
+    _add_decal_common_args(preview)
+    _add_decal_common_args(render)
+    preview.add_argument("--preview-scale", type=int, help="Diagnostic panel magnification [1,16] (default: 3)")
+    render.add_argument("--mask-out", help="Optional full-canvas effective alpha PNG")
+    render.add_argument("--crop-out", help="Optional native-resolution RGB/RGBA ROI PNG")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    if args.module == "decal":
-        params: dict[str, Any] = {}
-        if args.recipe:
-            loaded = json.loads(args.recipe.read_text(encoding="utf-8"))
-            if "recipe" in loaded and isinstance(loaded["recipe"], dict):
-                params.update(loaded["recipe"])
-            else:
-                params.update(loaded)
-
-        arg_map = {
-            "original": args.original,
-            "decal": args.decal,
-            "surface": args.surface,
-            "out": args.out,
-            "json_out": args.json_out,
-            "roi": args.roi,
-            "center": args.center,
-            "anchor_index": args.anchor_index,
-            "dx_frac": args.dx_frac,
-            "dy_frac": args.dy_frac,
-            "width_px": args.width_px,
-            "width_frac": args.width_frac,
-            "yaw": args.yaw,
-            "pitch": args.pitch,
-            "roll": args.roll,
-            "bulge": args.bulge,
-            "v_bulge": args.v_bulge,
-            "focal_mult": args.focal_mult,
-            "supersample": args.supersample,
-            "ink": args.ink,
-            "blend_space": args.blend_space,
-            "opacity": args.opacity,
-            "highlight_knockout": args.highlight_knockout,
-            "highlight_offset": args.highlight_offset,
-            "highlight_span": args.highlight_span,
-            "halo_strength": args.halo_strength,
-            "halo_radius": args.halo_radius,
-            "emissive_glow": args.emissive_glow,
-            "occluder_feather": args.occluder_feather,
-            "visible_mask": args.visible_mask,
-            "clip_to_surface": args.clip_to_surface,
-            "allow_out_of_range": args.allow_out_of_range,
-        }
-        for k, v in arg_map.items():
-            if v is not None:
-                params[k] = v
-
-        if args.occluder:
-            params["occluders"] = args.occluder
-        if args.action == "preview":
-            params["preview_scale"] = args.preview_scale
-        elif args.action == "render":
-            if args.mask_out:
-                params["mask_out"] = args.mask_out
-            if args.crop_out:
-                params["crop_out"] = args.crop_out
-
-        for req in ("original", "decal", "out"):
-            if not params.get(req):
-                parser.error(f"Missing required parameter: --{req} (or provide in --recipe)")
-
-        report = run_decal(params, args.action)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get("status") == "ok" else 2
-
-    parser.error(f"Unknown module: {args.module}")
-    return 2
+    try:
+        args = vars(build_parser().parse_args(argv))
+        args.pop("module")
+        mode = args.pop("action")
+        recipe_path = args.pop("recipe")
+        params = {}
+        if recipe_path is not None:
+            recipe_path = recipe_path.expanduser().resolve()
+            loaded = json.loads(recipe_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("recipe", loaded), dict):
+                raise ValueError("Expected a JSON recipe object or a report containing one")
+            params.update(loaded.get("recipe", loaded))
+        if args["width_frac"] is not None and args["width_px"] is None:
+            params.pop("width_px", None)
+        if args["anchor_index"] is not None and args["center"] is None:
+            params.pop("center", None)
+        args["occluders"] = args.pop("occluder")
+        params.update({k: v for k, v in args.items() if v is not None})
+        report = run_decal(params, mode, recipe_path=recipe_path)
+        code = 0 if report["status"] == "ok" else 2
+    except (ValueError, OSError, ArithmeticError, Image.DecompressionBombError) as exc:
+        report, code = {"status": "error", "error": str(exc)}, 1
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    return code
 
 
 if __name__ == "__main__":
