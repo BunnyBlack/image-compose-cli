@@ -1,4 +1,4 @@
-"""Project a decal onto a circular arc with parabolic vertical relief and audit the saved PNG."""
+"""Deterministic image-compositing CLI: curved-surface decal projection and multi-subject stage compositing."""
 
 from __future__ import annotations
 
@@ -1220,6 +1220,313 @@ def _add_decal_common_args(parser):
                         help="Override pose gate (default: off)")
 
 
+def _estimate_bilinear_gradient_bg(rgb_f: np.ndarray, margin_px: int = 32, smooth_k: int = 41) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate smooth 2D bilinear row-wise background field B(x,y) from left/right margins."""
+    h, w, _ = rgb_f.shape
+    m = max(4, min(margin_px, max(4, w // 12)))
+    bl = np.median(rgb_f[:, :m, :], axis=1)
+    br = np.median(rgb_f[:, w - m :, :], axis=1)
+    k = max(3, min(smooth_k | 1, h | 1))
+    def _smooth(v: np.ndarray) -> np.ndarray:
+        pad = np.pad(v, ((k // 2, k // 2), (0, 0)), mode="edge")
+        ker = np.ones(k, dtype=np.float32) / float(k)
+        return np.stack([np.convolve(pad[:, c], ker, mode="valid") for c in range(3)], axis=1)
+    bl_s = _smooth(bl)
+    br_s = _smooth(br)
+    t = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :, None]
+    bg_2d = bl_s[:, None, :] * (1.0 - t) + br_s[:, None, :] * t
+    return bg_2d, 0.5 * (bl_s + br_s)
+
+
+def _flood_fill_border_bg(mask_candidate: np.ndarray) -> np.ndarray:
+    """Return boolean mask of pixels connected to top, left, or right borders."""
+    h, w = mask_candidate.shape
+    visited = np.zeros((h, w), dtype=bool)
+    q: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        if mask_candidate[0, x] and not visited[0, x]:
+            visited[0, x] = True
+            q.append((0, x))
+    for y in range(h):
+        if mask_candidate[y, 0] and not visited[y, 0]:
+            visited[y, 0] = True
+            q.append((y, 0))
+        if mask_candidate[y, w - 1] and not visited[y, w - 1]:
+            visited[y, w - 1] = True
+            q.append((y, w - 1))
+    while q:
+        cy, cx = q.popleft()
+        if cy > 0 and mask_candidate[cy - 1, cx] and not visited[cy - 1, cx]:
+            visited[cy - 1, cx] = True
+            q.append((cy - 1, cx))
+        if cy + 1 < h and mask_candidate[cy + 1, cx] and not visited[cy + 1, cx]:
+            visited[cy + 1, cx] = True
+            q.append((cy + 1, cx))
+        if cx > 0 and mask_candidate[cy, cx - 1] and not visited[cy, cx - 1]:
+            visited[cy, cx - 1] = True
+            q.append((cy, cx - 1))
+        if cx + 1 < w and mask_candidate[cy, cx + 1] and not visited[cy, cx + 1]:
+            visited[cy, cx + 1] = True
+            q.append((cy, cx + 1))
+    return visited
+
+
+def _matte_gradient_subject(
+    img_path: Path,
+    bg_low: float,
+    bg_high: float,
+    hole_thresh: float,
+    defringe: float,
+    edge_feather: float,
+) -> tuple[Image.Image, np.ndarray, dict[str, Any]]:
+    """Matte a subject off a smooth gradient backdrop with border flood fill, flat interior holes, and color unmixing."""
+    with Image.open(img_path) as im_raw:
+        check_image_format(im_raw, "stage layer")
+        im_loaded = im_raw.copy()
+
+    if im_loaded.mode == "RGBA":
+        a_np = np.asarray(im_loaded.getchannel("A"), dtype=np.uint8)
+        if int(a_np.min()) < 250:
+            rgb_np = np.asarray(im_loaded.convert("RGB"), dtype=np.float32)
+            m = max(4, min(16, rgb_np.shape[1] // 8))
+            bg_row = np.median(np.concatenate([rgb_np[:, :m, :], rgb_np[:, -m:, :]], axis=1), axis=1)
+            fg_y, fg_x = np.where(a_np > 127)
+            bbox = [int(fg_x.min()), int(fg_y.min()), int(fg_x.max()), int(fg_y.max())] if fg_x.size else [0, 0, 0, 0]
+            return im_loaded, bg_row, {
+                "source_alpha": True,
+                "fg_pixels": int((a_np > 127).sum()),
+                "hole_pixels": 0,
+                "fg_bbox": bbox,
+            }
+
+    rgb_f = np.asarray(im_loaded.convert("RGB"), dtype=np.float32)
+    h, w, _ = rgb_f.shape
+    bg_2d, bg_row_avg = _estimate_bilinear_gradient_bg(rgb_f)
+    diff = np.linalg.norm(rgb_f - bg_2d, axis=2)
+
+    outer_bg = _flood_fill_border_bg(diff < bg_high)
+    if hole_thresh > 0.0:
+        gx = np.abs(np.diff(rgb_f, axis=1, prepend=rgb_f[:, :1, :])).mean(axis=2)
+        gy = np.abs(np.diff(rgb_f, axis=0, prepend=rgb_f[:1, :, :])).mean(axis=2)
+        interior_hole = (~outer_bg) & (diff < hole_thresh) & ((gx + gy) < 3.0)
+    else:
+        interior_hole = np.zeros((h, w), dtype=bool)
+
+    any_bg_u8 = ((outer_bg | interior_hole).astype(np.uint8) * 255)
+    near_bg = np.asarray(Image.fromarray(any_bg_u8, mode="L").filter(ImageFilter.MaxFilter(5)), dtype=np.uint8) > 0
+
+    soft = np.clip((diff - bg_low) / max(1.0, bg_high - bg_low), 0.0, 1.0)
+    alpha = np.where(near_bg, soft, 1.0)
+    alpha = np.where(outer_bg & (diff <= bg_low), 0.0, alpha)
+    alpha = np.where(interior_hole & (diff <= min(bg_low, hole_thresh * 0.82)), 0.0, alpha)
+
+    if edge_feather > 0.0:
+        a_im = Image.fromarray(np.rint(np.clip(alpha, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L")
+        a_blur = np.asarray(a_im.filter(ImageFilter.GaussianBlur(radius=edge_feather)), dtype=np.float32) / 255.0
+        alpha = np.where(near_bg, a_blur, 1.0)
+        alpha = np.where(alpha < 0.015, 0.0, np.where(alpha > 0.992, 1.0, alpha))
+
+    out_rgb = rgb_f.copy()
+    if defringe > 0.0:
+        semi = (alpha > 0.015) & (alpha < 0.985)
+        if np.any(semi):
+            a_safe = np.maximum(alpha, 0.16)[..., None]
+            unmixed = np.clip((rgb_f - (1.0 - alpha[..., None]) * bg_2d) / a_safe, 0.0, 255.0)
+            mix_w = float(np.clip(defringe, 0.0, 1.0))
+            out_rgb = np.where(semi[..., None], rgb_f * (1.0 - mix_w) + unmixed * mix_w, rgb_f)
+
+    rgba_u8 = np.concatenate(
+        [
+            np.rint(np.clip(out_rgb, 0.0, 255.0)).astype(np.uint8),
+            np.rint(np.clip(alpha, 0.0, 1.0) * 255.0).astype(np.uint8)[..., None],
+        ],
+        axis=2,
+    )
+    fg_y, fg_x = np.where(alpha > 0.5)
+    bbox = [int(fg_x.min()), int(fg_y.min()), int(fg_x.max()), int(fg_y.max())] if fg_x.size else [0, 0, 0, 0]
+    return Image.fromarray(rgba_u8, mode="RGBA"), bg_row_avg, {
+        "source_alpha": False,
+        "fg_pixels": int((alpha > 0.5).sum()),
+        "hole_pixels": int(interior_hole.sum()),
+        "fg_bbox": bbox,
+    }
+
+
+def _parse_rgb_csv(spec: str | list[float] | tuple[float, ...]) -> np.ndarray:
+    if isinstance(spec, str):
+        parts = [float(x.strip()) for x in spec.split(",")]
+    else:
+        parts = [float(x) for x in spec]
+    if len(parts) != 3 or not all(math.isfinite(v) and 0.0 <= v <= 255.0 for v in parts):
+        raise ValueError(f"Expected R,G,B values in [0, 255], got: {spec}")
+    return np.array(parts, dtype=np.float32)
+
+
+def run_stage(params: dict[str, Any]) -> dict[str, Any]:
+    layers_raw: list[dict[str, Any]] = list(params.get("layers") or [])
+    if not layers_raw:
+        raise ValueError("stage requires at least one layer via --spec or --layer")
+
+    out_path = Path(params["out"]).expanduser().resolve()
+    json_out = Path(params["json_out"]).expanduser().resolve() if params.get("json_out") else None
+    in_paths = {Path(l["path"]).expanduser().resolve() for l in layers_raw}
+    if out_path in in_paths:
+        raise ValueError("Output path must be distinct from all input layers")
+    if json_out is not None and (json_out in in_paths or json_out == out_path):
+        raise ValueError("JSON output path must be distinct from inputs and --out")
+
+    bg_low = float(params.get("bg_low", 9.5))
+    bg_high = float(params.get("bg_high", 22.0))
+    hole_thresh = float(params.get("hole_thresh", 6.0))
+    defringe = float(params.get("defringe", 0.90))
+    edge_feather = float(params.get("edge_feather", 0.65))
+    overlap_shadow = float(params.get("overlap_shadow", 0.20))
+    overlap_shadow_radius = float(params.get("overlap_shadow_radius", 22.0))
+    shadow_dx, shadow_dy = [float(v) for v in params.get("overlap_shadow_offset", [8.0, 6.0])]
+    matte_debug_dir = Path(params["matte_debug_dir"]).expanduser().resolve() if params.get("matte_debug_dir") else None
+    if matte_debug_dir is not None:
+        matte_debug_dir.mkdir(parents=True, exist_ok=True)
+
+    prepared: list[dict[str, Any]] = []
+    bg_ramps: list[np.ndarray] = []
+    max_x, max_y = 0, 0
+
+    for idx, lspec in enumerate(layers_raw):
+        p = Path(lspec["path"]).expanduser().resolve()
+        scale = float(lspec.get("scale", 1.0))
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"Layer scale must be positive, got {scale}")
+        x = int(round(float(lspec.get("x", 0))))
+        y = int(round(float(lspec.get("y", 0))))
+        z = float(lspec.get("z", idx))
+        l_low = float(lspec.get("bg_low", bg_low))
+        l_high = float(lspec.get("bg_high", bg_high))
+        l_hole = float(lspec.get("hole_thresh", hole_thresh))
+        l_defringe = float(lspec.get("defringe", defringe))
+
+        rgba, bg_row, meta = _matte_gradient_subject(p, l_low, l_high, l_hole, l_defringe, edge_feather)
+        if abs(scale - 1.0) > 1e-4:
+            nw = max(1, int(round(rgba.width * scale)))
+            nh = max(1, int(round(rgba.height * scale)))
+            rgba = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+
+        if matte_debug_dir is not None:
+            rgba.save(matte_debug_dir / f"layer_{idx}_{p.stem}_cutout.png", "PNG")
+            rgba.getchannel("A").save(matte_debug_dir / f"layer_{idx}_{p.stem}_alpha.png", "PNG")
+
+        bg_ramps.append(bg_row)
+        max_x = max(max_x, x + rgba.width)
+        max_y = max(max_y, y + rgba.height)
+        prepared.append({
+            "index": idx,
+            "path": str(p),
+            "sha256": sha256_file(p),
+            "x": x,
+            "y": y,
+            "scale": scale,
+            "z": z,
+            "size": [rgba.width, rgba.height],
+            "rgba": rgba,
+            "matte_meta": meta,
+        })
+
+    if params.get("canvas_size"):
+        cw, ch = int(params["canvas_size"][0]), int(params["canvas_size"][1])
+    else:
+        cw, ch = max(1, max_x), max(1, max_y)
+    if cw <= 0 or ch <= 0:
+        raise ValueError(f"Canvas size must be positive, got {cw}x{ch}")
+
+    if params.get("bg_top") is not None and params.get("bg_bottom") is not None:
+        top_rgb = _parse_rgb_csv(params["bg_top"])
+        bot_rgb = _parse_rgb_csv(params["bg_bottom"])
+        t_y = np.linspace(0.0, 1.0, ch, dtype=np.float32)[:, None]
+        unified_row = top_rgb[None, :] * (1.0 - t_y) + bot_rgb[None, :] * t_y
+    else:
+        resampled = []
+        for r in bg_ramps:
+            r_im = Image.fromarray(np.clip(np.rint(r), 0, 255).astype(np.uint8)[:, None, :], mode="RGB")
+            r_res = np.asarray(r_im.resize((1, ch), Image.Resampling.BILINEAR), dtype=np.float32)[:, 0, :]
+            resampled.append(r_res)
+        unified_row = np.mean(np.stack(resampled, axis=0), axis=0)
+
+    rng = np.random.default_rng(20261211)
+    dither = (rng.random((ch, cw, 3), dtype=np.float32) - 0.5) * 0.9
+    canvas_rgb = np.clip(unified_row[:, None, :] + dither, 0.0, 255.0).astype(np.float32)
+    occ_alpha = np.zeros((ch, cw), dtype=np.float32)
+
+    prepared.sort(key=lambda item: (item["z"], item["index"]))
+    overlap_pixels_total = 0
+
+    for item in prepared:
+        rgba_np = np.asarray(item["rgba"], dtype=np.float32)
+        lh, lw, _ = rgba_np.shape
+        x0, y0 = item["x"], item["y"]
+        dx0, dy0 = max(0, x0), max(0, y0)
+        dx1, dy1 = min(cw, x0 + lw), min(ch, y0 + lh)
+        if dx1 <= dx0 or dy1 <= dy0:
+            item["overlap_pixels_with_rear"] = 0
+            continue
+        sx0, sy0 = dx0 - x0, dy0 - y0
+        sx1, sy1 = sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)
+
+        fg_rgb = rgba_np[sy0:sy1, sx0:sx1, :3]
+        fg_a = rgba_np[sy0:sy1, sx0:sx1, 3] / 255.0
+
+        rear_sub = occ_alpha[dy0:dy1, dx0:dx1]
+        ov_px = int(((fg_a > 0.3) & (rear_sub > 0.3)).sum())
+        overlap_pixels_total += ov_px
+        item["overlap_pixels_with_rear"] = ov_px
+
+        if overlap_shadow > 0.0 and overlap_shadow_radius > 0.0 and float(occ_alpha.max()) > 0.05:
+            full_front = np.zeros((ch, cw), dtype=np.uint8)
+            sh_x0, sh_y0 = int(round(x0 + shadow_dx)), int(round(y0 + shadow_dy))
+            sdx0, sdy0 = max(0, sh_x0), max(0, sh_y0)
+            sdx1, sdy1 = min(cw, sh_x0 + lw), min(ch, sh_y0 + lh)
+            if sdx1 > sdx0 and sdy1 > sdy0:
+                ssx0, ssy0 = sdx0 - sh_x0, sdy0 - sh_y0
+                full_front[sdy0:sdy1, sdx0:sdx1] = np.rint(
+                    rgba_np[ssy0 : ssy0 + (sdy1 - sdy0), ssx0 : ssx0 + (sdx1 - sdx0), 3]
+                ).astype(np.uint8)
+                sh_blur = np.asarray(
+                    Image.fromarray(full_front, mode="L").filter(ImageFilter.GaussianBlur(radius=overlap_shadow_radius)),
+                    dtype=np.float32,
+                ) / 255.0
+                sh_strength = np.clip(sh_blur * occ_alpha * overlap_shadow, 0.0, 0.75)
+                canvas_rgb *= (1.0 - sh_strength[..., None])
+
+        a3 = fg_a[..., None]
+        canvas_rgb[dy0:dy1, dx0:dx1] = fg_rgb * a3 + canvas_rgb[dy0:dy1, dx0:dx1] * (1.0 - a3)
+        occ_alpha[dy0:dy1, dx0:dx1] = np.clip(fg_a + rear_sub * (1.0 - fg_a), 0.0, 1.0)
+
+    out_im = Image.fromarray(np.rint(np.clip(canvas_rgb, 0.0, 255.0)).astype(np.uint8), mode="RGB")
+    crop_box = params.get("crop")
+    if crop_box is not None:
+        cx0, cy0, cx1, cy1 = [int(v) for v in crop_box]
+        if not (0 <= cx0 < cx1 <= cw and 0 <= cy0 < cy1 <= ch):
+            raise ValueError(f"Crop box {crop_box} out of canvas bounds {cw}x{ch}")
+        out_im = out_im.crop((cx0, cy0, cx1, cy1))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_im.save(out_path, "PNG")
+
+    report = {
+        "status": "ok",
+        "command": "stage",
+        "canvas_size": [cw, ch],
+        "crop": list(crop_box) if crop_box is not None else None,
+        "output_size": [out_im.width, out_im.height],
+        "output_path": str(out_path),
+        "output_sha256": sha256_file(out_path),
+        "overlap_pixels_total": overlap_pixels_total,
+        "layers": [{k: v for k, v in item.items() if k != "rgba"} for item in prepared],
+    }
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
 def build_parser():
     parser = JsonArgumentParser(description=__doc__)
     top = parser.add_subparsers(dest="module", required=True)
@@ -1232,30 +1539,89 @@ def build_parser():
     preview.add_argument("--preview-scale", type=int, help="Diagnostic panel magnification [1,16] (default: 3)")
     render.add_argument("--mask-out", help="Optional full-canvas effective alpha PNG")
     render.add_argument("--crop-out", help="Optional native-resolution RGB/RGBA ROI PNG")
+
+    stg = top.add_parser(
+        "stage",
+        help="Multi-subject gradient-background matting (with color unmixing) and Z-order overlap compositing",
+    )
+    stg.add_argument("--spec", type=Path, help="Optional JSON layout spec (layers, canvas_size, crop, backdrop, shadow)")
+    stg.add_argument("--layer", action="append", help="Layer 'path:x:y[:scale[:z]]' (repeatable; higher z renders in front)")
+    stg.add_argument("--canvas-size", type=int, nargs=2, metavar=("W", "H"), help="Output canvas W H before optional --crop")
+    stg.add_argument("--crop", type=int, nargs=4, metavar=("X0", "Y0", "X1", "Y1"), help="Optional final lossless crop box")
+    stg.add_argument("--bg-top", type=str, help="Unified backdrop top RGB 'R,G,B' (default: averaged from layer backgrounds)")
+    stg.add_argument("--bg-bottom", type=str, help="Unified backdrop bottom RGB 'R,G,B' (default: averaged from layer backgrounds)")
+    stg.add_argument("--bg-low", type=float, default=None, help="Color-distance low threshold for alpha=0 background (default: 9.5)")
+    stg.add_argument("--bg-high", type=float, default=None, help="Color-distance high threshold for alpha=1 foreground (default: 22.0)")
+    stg.add_argument("--hole-thresh", type=float, default=None, help="Strict flat interior-hole threshold (default: 6.0; 0 disables)")
+    stg.add_argument("--defringe", type=float, default=None, help="Color-unmixing strength on semi-transparent edges [0,1] (default: 0.90)")
+    stg.add_argument("--edge-feather", type=float, default=None, help="Sub-pixel edge anti-alias blur radius (default: 0.65)")
+    stg.add_argument("--overlap-shadow", type=float, default=None, help="Soft contact drop-shadow opacity cast onto rear layers (default: 0.20)")
+    stg.add_argument("--overlap-shadow-radius", type=float, default=None, help="Gaussian blur radius in px for contact shadow (default: 22.0)")
+    stg.add_argument("--overlap-shadow-offset", type=float, nargs=2, default=None, metavar=("DX", "DY"), help="Contact shadow offset DX DY in px (default: 8 6)")
+    stg.add_argument("--matte-debug-dir", type=Path, help="Optional folder to save per-layer RGBA cutouts and alpha masks")
+    stg.add_argument("--out", type=Path, required=True, help="Output lossless PNG path")
+    stg.add_argument("--json-out", type=Path, help="Optional JSON audit report path")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         args = vars(build_parser().parse_args(argv))
-        args.pop("module")
-        mode = args.pop("action")
-        recipe_path = args.pop("recipe")
-        params = {}
-        if recipe_path is not None:
-            recipe_path = recipe_path.expanduser().resolve()
-            loaded = json.loads(recipe_path.read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict) or not isinstance(loaded.get("recipe", loaded), dict):
-                raise ValueError("Expected a JSON recipe object or a report containing one")
-            params.update(loaded.get("recipe", loaded))
-        if args["width_frac"] is not None and args["width_px"] is None:
-            params.pop("width_px", None)
-        if args["anchor_index"] is not None and args["center"] is None:
-            params.pop("center", None)
-        args["occluders"] = args.pop("occluder")
-        params.update({k: v for k, v in args.items() if v is not None})
-        report = run_decal(params, mode, recipe_path=recipe_path)
-        code = 0 if report["status"] == "ok" else 2
+        module = args.pop("module")
+        if module == "stage":
+            params: dict[str, Any] = {}
+            spec_path = args.pop("spec")
+            if spec_path is not None:
+                loaded = json.loads(spec_path.expanduser().resolve().read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("Expected a JSON object for --spec")
+                params.update(loaded)
+            raw_layers = args.pop("layer")
+            if raw_layers:
+                parsed_layers = []
+                for idx, tok in enumerate(raw_layers):
+                    path_str = tok
+                    nums: list[float] = []
+                    while ":" in path_str and len(nums) < 4:
+                        head, tail = path_str.rsplit(":", 1)
+                        try:
+                            nums.insert(0, float(tail))
+                            path_str = head
+                        except ValueError:
+                            break
+                    if len(nums) < 2:
+                        raise ValueError(f"Invalid --layer '{tok}'; expected 'path:x:y[:scale[:z]]'")
+                    parsed_layers.append({
+                        "path": path_str,
+                        "x": nums[0],
+                        "y": nums[1],
+                        "scale": nums[2] if len(nums) >= 3 else 1.0,
+                        "z": nums[3] if len(nums) >= 4 else float(idx),
+                    })
+                params["layers"] = parsed_layers
+            for k, v in args.items():
+                if v is not None:
+                    params[k] = v
+            report = run_stage(params)
+            code = 0 if report["status"] == "ok" else 2
+        else:
+            mode = args.pop("action")
+            recipe_path = args.pop("recipe")
+            params = {}
+            if recipe_path is not None:
+                recipe_path = recipe_path.expanduser().resolve()
+                loaded = json.loads(recipe_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict) or not isinstance(loaded.get("recipe", loaded), dict):
+                    raise ValueError("Expected a JSON recipe object or a report containing one")
+                params.update(loaded.get("recipe", loaded))
+            if args["width_frac"] is not None and args["width_px"] is None:
+                params.pop("width_px", None)
+            if args["anchor_index"] is not None and args["center"] is None:
+                params.pop("center", None)
+            args["occluders"] = args.pop("occluder")
+            params.update({k: v for k, v in args.items() if v is not None})
+            report = run_decal(params, mode, recipe_path=recipe_path)
+            code = 0 if report["status"] == "ok" else 2
     except (ValueError, OSError, ArithmeticError, Image.DecompressionBombError) as exc:
         report, code = {"status": "error", "error": str(exc)}, 1
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))

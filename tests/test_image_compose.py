@@ -853,5 +853,83 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_allclose(tiled, single, atol=1e-6, rtol=0)
 
 
+class StageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_gradient_subject(self, path: Path, top_rgb, bot_rgb, rect_rgb, rect_box, hole_box=None):
+        w, h = 160, 200
+        t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        ramp = np.array(top_rgb, dtype=np.float32)[None, :] * (1.0 - t) + np.array(bot_rgb, dtype=np.float32)[None, :] * t
+        img = np.broadcast_to(ramp[:, None, :], (h, w, 3)).copy()
+        x0, y0, x1, y1 = rect_box
+        img[y0:y1, x0:x1] = np.array(rect_rgb, dtype=np.float32)
+        if hole_box is not None:
+            hx0, hy0, hx1, hy1 = hole_box
+            img[hy0:hy1, hx0:hx1] = ramp[hy0:hy1, None, :]
+        Image.fromarray(np.rint(np.clip(img, 0, 255)).astype(np.uint8), mode="RGB").save(path, "PNG")
+
+    def test_stage_gradient_matting_z_overlap_and_contact_shadow(self):
+        left = self.dir / "left.png"
+        right = self.dir / "right.png"
+        out = self.dir / "staged.png"
+        rep_p = self.dir / "staged.json"
+        # Two different smooth gradient backdrops (purple-tinted vs slate-tinted) + interior hole on left subject
+        self._make_gradient_subject(left, (40, 38, 68), (118, 110, 152), (220, 80, 90), (45, 30, 125, 175), hole_box=(75, 80, 95, 110))
+        self._make_gradient_subject(right, (52, 54, 70), (110, 108, 140), (80, 180, 220), (35, 40, 120, 180))
+
+        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+            rc = cli.main([
+                "stage",
+                "--layer", f"{right}:70:10:1.0:1",
+                "--layer", f"{left}:0:0:1.0:2",
+                "--canvas-size", "240", "220",
+                "--overlap-shadow", "0.35",
+                "--overlap-shadow-radius", "8",
+                "--overlap-shadow-offset", "6", "0",
+                "--out", str(out),
+                "--json-out", str(rep_p),
+            ])
+        self.assertEqual(rc, 0)
+        rep = json.loads(rep_p.read_text(encoding="utf-8"))
+        self.assertEqual(rep["status"], "ok")
+        self.assertEqual(rep["output_size"], [240, 220])
+        self.assertGreater(rep["overlap_pixels_total"], 500)
+
+        with Image.open(out) as im_out:
+            arr = np.asarray(im_out.convert("RGB"), dtype=np.float32)
+        # Background seam check: left margin vs right margin at same row should match within dither noise (<3)
+        self.assertLess(np.linalg.norm(arr[20, 10] - arr[20, 230]), 3.0)
+        # Interior hole on left subject should match unified background at y=95
+        self.assertLess(np.linalg.norm(arr[95, 85] - arr[95, 10]), 3.5)
+        # Overlap check: at (x=115, y=100), left layer (z=2, red) sits cleanly in front of right layer (z=1, cyan)
+        self.assertGreater(arr[100, 115, 0], 190.0)
+        self.assertLess(arr[100, 115, 2], 120.0)
+        # Contact shadow check: just right of left layer's edge (x=130, y=100) on right layer should be darkened vs unshadowed x=170
+        self.assertLess(arr[100, 130].mean(), arr[100, 170].mean() - 10.0)
+
+    def test_stage_spec_crop_and_path_collision_guard(self):
+        subj = self.dir / "subj.png"
+        self._make_gradient_subject(subj, (45, 45, 65), (95, 95, 125), (210, 190, 160), (40, 30, 120, 170))
+        spec = self.dir / "spec.json"
+        out = self.dir / "cropped.png"
+        spec.write_text(json.dumps({
+            "canvas_size": [180, 200],
+            "crop": [20, 10, 160, 190],
+            "layers": [{"path": str(subj), "x": 10, "y": 0, "scale": 1.0, "z": 1}],
+        }), encoding="utf-8")
+        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+            self.assertEqual(cli.main(["stage", "--spec", str(spec), "--out", str(out)]), 0)
+        with Image.open(out) as im_out:
+            self.assertEqual(im_out.size, (140, 180))
+        # Path collision with input must fail cleanly with exit code 1
+        with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+            self.assertEqual(cli.main(["stage", "--spec", str(spec), "--out", str(subj)]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
