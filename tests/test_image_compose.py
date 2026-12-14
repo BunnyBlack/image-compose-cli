@@ -931,5 +931,648 @@ class StageTests(unittest.TestCase):
             self.assertEqual(cli.main(["stage", "--spec", str(spec), "--out", str(subj)]), 1)
 
 
+class BlurTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = ROOT / "temp"
+        if not cls.scratch.exists():
+            cls.scratch.mkdir()
+            cls.addClassCleanup(cls.scratch.rmdir)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=self.scratch)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.base = self.dir / "base.png"
+        self.out = self.dir / "out.png"
+        self.mask_out = self.dir / "mask.png"
+        stripes = np.zeros((96, 128, 3), dtype=np.uint8)
+        stripes[:, ::2] = 255
+        Image.fromarray(stripes).save(self.base)
+
+    def invoke(self, args, code):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            status = cli.main(list(map(str, args)))
+        self.assertEqual(status, code, stdout.getvalue())
+        return json.loads(stdout.getvalue(), parse_constant=self.fail)
+
+    def test_blur_full_canvas_srgb_linear_and_zero_noop(self):
+        for space, expected in (("srgb", 128), ("linear", 188)):
+            with self.subTest(space=space):
+                out = self.dir / f"blur_{space}.png"
+                rep = self.invoke([
+                    "blur", "render", "--original", self.base, "--radius", "6",
+                    "--blend-space", space, "--out", out,
+                ], 0)
+                self.assertEqual(rep["metrics"]["full_pixels_changed_outside_alpha"], 0)
+                center = pixels(out)[48, 64, 0]
+                self.assertLess(abs(int(center) - expected), 4)
+
+        for flag, val in (("--radius", "0"), ("--strength", "0")):
+            with self.subTest(flag=flag):
+                out = self.dir / f"noop_{flag.strip('-')}.png"
+                rep = self.invoke(["blur", "render", "--original", self.base, flag, val, "--out", out], 0)
+                self.assertEqual(rep["metrics"]["total_pixels_modified"], 0)
+                self.assertIsNone(rep["metrics"]["affected_bbox"])
+                np.testing.assert_array_equal(pixels(out), pixels(self.base))
+
+    def test_blur_roi_rounded_polygon_preview_replay_and_lossless(self):
+        prev = self.dir / "preview.png"
+        r_prev = self.invoke([
+            "blur", "preview", "--original", self.base,
+            "--roi", "24", "16", "104", "80", "--corner-radius", "12",
+            "--region", "20,10;110,10;110,85;20,85",
+            "--feather", "3", "--radius", "8", "--strength", "0.85",
+            "--out", prev,
+        ], 0)
+        self.assertTrue(prev.is_file())
+        self.assertEqual(r_prev["command"], "blur preview")
+
+        r_ren = self.invoke([
+            "blur", "render", "--recipe", r_prev["json_out"],
+            "--out", self.out, "--mask-out", self.mask_out,
+        ], 0)
+        self.assertEqual(r_ren["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        self.assertGreater(r_ren["metrics"]["total_pixels_modified"], 100)
+        out_arr = pixels(self.out)
+        base_arr = pixels(self.base)
+        mask_arr = pixels(self.mask_out)
+        np.testing.assert_array_equal(out_arr[mask_arr == 0], base_arr[mask_arr == 0])
+        # Corner outside feathered ROI must remain untouched.
+        np.testing.assert_array_equal(out_arr[0, 0], base_arr[0, 0])
+
+    def test_blur_invert_mask_and_rgba_premul_no_bleed(self):
+        # Foreground white square on RGBA transparent canvas with hidden black RGB outside alpha.
+        rgba = np.zeros((64, 64, 4), dtype=np.uint8)
+        rgba[16:48, 16:48] = (240, 200, 120, 255)
+        rgba_path = self.dir / "rgba.png"
+        Image.fromarray(rgba).save(rgba_path)
+
+        subj_mask = np.zeros((64, 64), dtype=np.uint8)
+        subj_mask[20:44, 20:44] = 255
+        mask_in = self.dir / "subject_mask.png"
+        Image.fromarray(subj_mask, mode="L").save(mask_in)
+
+        rep = self.invoke([
+            "blur", "render", "--original", rgba_path,
+            "--mask", mask_in, "--invert-mask", "--radius", "5",
+            "--out", self.out, "--mask-out", self.mask_out,
+        ], 0)
+        self.assertEqual(rep["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        out_arr = pixels(self.out)
+        # Protected subject core must be bit-identical.
+        np.testing.assert_array_equal(out_arr[20:44, 20:44], rgba[20:44, 20:44])
+        # Semi-transparent blurred halo outside the square should retain warm RGB, not bleed black.
+        halo_px = out_arr[14, 32]
+        self.assertGreater(int(halo_px[3]), 10)
+        self.assertGreater(int(halo_px[0]), 220)
+
+        # Preserve alpha mode leaves alpha untouched and ignores hidden RGB behind transparent pixels.
+        rgba_alt = rgba.copy()
+        rgba_alt[rgba_alt[..., 3] == 0, :3] = 255
+        rgba_alt_path = self.dir / "rgba_alt.png"
+        Image.fromarray(rgba_alt).save(rgba_alt_path)
+        out_pres1 = self.dir / "preserve1.png"
+        out_pres2 = self.dir / "preserve2.png"
+        self.invoke([
+            "blur", "render", "--original", rgba_path,
+            "--base-alpha-mode", "preserve", "--radius", "4", "--out", out_pres1,
+        ], 0)
+        self.invoke([
+            "blur", "render", "--original", rgba_alt_path,
+            "--base-alpha-mode", "preserve", "--radius", "4", "--out", out_pres2,
+        ], 0)
+        p1, p2 = pixels(out_pres1), pixels(out_pres2)
+        np.testing.assert_array_equal(p1[..., 3], rgba[..., 3])
+        visible = rgba[..., 3] > 0
+        np.testing.assert_array_equal(p1[visible], p2[visible])
+
+    def test_blur_opaque_black_rgba_mask_selects_nothing(self):
+        # Opaque black RGBA/LA mask must select 0% (not 100%), while transparent black cutout selects cutout.
+        for mode, fill in (("RGBA", (0, 0, 0, 255)), ("LA", (0, 255))):
+            with self.subTest(mode=mode):
+                m_path = self.dir / f"black_{mode}.png"
+                Image.new(mode, (128, 96), fill).save(m_path)
+                out = self.dir / f"out_{mode}.png"
+                rep = self.invoke([
+                    "blur", "render", "--original", self.base,
+                    "--mask", m_path, "--radius", "6", "--out", out,
+                ], 0)
+                self.assertEqual(rep["metrics"]["total_pixels_modified"], 0)
+                self.assertIsNone(rep["metrics"]["affected_bbox"])
+                np.testing.assert_array_equal(pixels(out), pixels(self.base))
+
+        # Black silhouette on transparent background (alpha-only mask) still selects the silhouette.
+        cutout = np.zeros((96, 128, 4), dtype=np.uint8)
+        cutout[20:70, 30:90, 3] = 255
+        cut_path = self.dir / "black_cutout.png"
+        Image.fromarray(cutout).save(cut_path)
+        out_cut = self.dir / "out_cut.png"
+        rep_cut = self.invoke([
+            "blur", "render", "--original", self.base,
+            "--mask", cut_path, "--radius", "6", "--out", out_cut,
+        ], 0)
+        self.assertGreater(rep_cut["metrics"]["total_pixels_modified"], 500)
+        self.assertEqual(rep_cut["metrics"]["full_pixels_changed_outside_alpha"], 0)
+
+    def test_blur_validation_and_unknown_recipe_key(self):
+        target = self.dir / "unused" / "out.png"
+        for bad in (["--radius", "-1"], ["--strength", "1.5"], ["--roi", "10", "10", "5", "20"]):
+            with self.subTest(bad=bad):
+                res = self.invoke(["blur", "render", "--original", self.base, "--out", target] + bad, 1)
+                self.assertEqual(res["status"], "error")
+                self.assertFalse(target.parent.exists())
+        bad_recipe = self.dir / "bad.json"
+        bad_recipe.write_text(json.dumps({"original": str(self.base), "out": str(target), "bogus": 1}), encoding="utf-8")
+        res = self.invoke(["blur", "render", "--recipe", bad_recipe], 1)
+        self.assertIn("bogus", res["error"])
+        self.assertFalse(target.parent.exists())
+
+
+class TextTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = ROOT / "temp"
+        if not cls.scratch.exists():
+            cls.scratch.mkdir()
+            cls.addClassCleanup(cls.scratch.rmdir)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=self.scratch)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.base = self.dir / "base.png"
+        self.out = self.dir / "out.png"
+        self.mask_out = self.dir / "mask.png"
+        Image.new("RGB", (320, 200), (30, 45, 70)).save(self.base)
+
+    def invoke(self, args, code):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            status = cli.main(list(map(str, args)))
+        self.assertEqual(status, code, stdout.getvalue())
+        return json.loads(stdout.getvalue(), parse_constant=self.fail)
+
+    def test_text_overlay_preview_render_effects_and_lossless_audit(self):
+        prev = self.dir / "text_prev.png"
+        r_prev = self.invoke([
+            "text", "preview", "--original", self.base,
+            "--text", "HELLO\nWORLD", "--font-size", "32",
+            "--color", "#FFEE55", "--stroke-width", "2", "--stroke-color", "#111111",
+            "--shadow-offset", "3", "3", "--shadow-blur", "4", "--shadow-color", "#00000099",
+            "--glow-radius", "3", "--glow-strength", "0.5", "--glow-color", "#FFFFFFAA",
+            "--box-color", "#00000066", "--box-padding", "12", "8", "--box-radius", "8",
+            "--letter-spacing", "2", "--rotate", "5",
+            "--pos-frac", "0.5", "0.5", "--anchor", "mm",
+            "--out", prev,
+        ], 0)
+        self.assertTrue(prev.is_file())
+        self.assertEqual(r_prev["layers"][0]["line_count"], 2)
+        self.assertFalse(r_prev["metrics"]["any_clipped"])
+
+        # Replay via recipe and verify lossless invariant outside alpha mask.
+        r_ren = self.invoke([
+            "text", "render", "--recipe", r_prev["json_out"],
+            "--out", self.out, "--mask-out", self.mask_out,
+        ], 0)
+        self.assertEqual(r_ren["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        self.assertGreater(r_ren["metrics"]["total_pixels_modified"], 200)
+        out_arr, base_arr, mask_arr = pixels(self.out), pixels(self.base), pixels(self.mask_out)
+        np.testing.assert_array_equal(out_arr[mask_arr == 0], base_arr[mask_arr == 0])
+
+        # Override position during recipe replay.
+        shifted = self.dir / "shifted.png"
+        r_shift = self.invoke([
+            "text", "render", "--recipe", r_prev["json_out"],
+            "--pos", "120", "90", "--out", shifted,
+        ], 0)
+        self.assertEqual(r_shift["layers"][0]["anchor_xy"], [120.0, 90.0])
+
+    def test_text_auto_fit_transparent_feeds_decal_render(self):
+        sticker = self.dir / "text_sticker.png"
+        rep = self.invoke([
+            "text", "render", "--auto-fit", "--auto-fit-padding", "12",
+            "--text", "BADGE", "--font-size", "40", "--color", "#FFFFFF",
+            "--stroke-width", "2", "--stroke-color", "#202020",
+            "--out", sticker,
+        ], 0)
+        self.assertEqual(rep["orig_mode"], "RGBA")
+        arr = pixels(sticker)
+        self.assertEqual(arr.shape[2], 4)
+        # Corners of auto-fit padding must be transparent.
+        self.assertEqual(int(arr[0, 0, 3]), 0)
+        self.assertGreater(int(arr[..., 3].max()), 200)
+
+        # Feed the generated transparent text sticker directly into decal render.
+        decal_out = self.dir / "decal_on_base.png"
+        d_rep = self.invoke([
+            "decal", "render", "--original", self.base, "--decal", sticker,
+            "--ink", "normal", "--center", "160", "100", "--width-px", "140",
+            "--yaw", "-12", "--bulge", "0.3", "--out", decal_out,
+        ], 0)
+        self.assertEqual(d_rep["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        self.assertGreater(d_rep["metrics"]["total_pixels_modified"], 100)
+
+    def test_text_wrap_vertical_spec_file_and_clip_warning(self):
+        tf = self.dir / "copy.txt"
+        tf.write_text("One two three four five six seven", encoding="utf-8")
+        wrapped = self.dir / "wrapped.png"
+        r_wrap = self.invoke([
+            "text", "render", "--original", self.base, "--text-file", tf,
+            "--font-size", "24", "--max-width", "120", "--align", "left",
+            "--out", wrapped,
+        ], 0)
+        self.assertGreaterEqual(r_wrap["layers"][0]["line_count"], 2)
+
+        # Multi-layer spec combining horizontal + vertical text and testing clipping suggestion.
+        spec = self.dir / "layout.json"
+        spec.write_text(json.dumps({
+            "original": str(self.base),
+            "layers": [
+                {"text": "TOP", "font_size": 24, "pos": [160, 20], "anchor": "mt", "color": "#FFFFFF"},
+                {"text": "VERT", "font_size": 22, "direction": "vertical", "pos": [315, 100], "anchor": "lm", "color": "#FFDD44"},
+            ],
+        }), encoding="utf-8")
+        multi_out = self.dir / "multi.png"
+        r_multi = self.invoke(["text", "render", "--spec", spec, "--out", multi_out], 0)
+        self.assertEqual(len(r_multi["layers"]), 2)
+        self.assertTrue(r_multi["metrics"]["any_clipped"])
+        self.assertTrue(any("outside" in s.lower() for s in r_multi["suggest"]))
+        self.assertEqual(r_multi["metrics"]["full_pixels_changed_outside_alpha"], 0)
+
+    def test_text_uninstalled_open_source_font_never_downloads_silently(self):
+        import install_fonts as fm
+        empty_font_dir = self.dir / "empty_fonts"
+        empty_font_dir.mkdir()
+        with patch.object(fm, "get_system_font_dirs", return_value=[]):
+            res = self.invoke([
+                "text", "render", "--original", self.base,
+                "--text", "Test", "--font", "noto-sans-sc", "--font-dir", empty_font_dir,
+                "--out", self.out,
+            ], 1)
+        self.assertEqual(res["status"], "error")
+        self.assertIn("not installed", res["error"].lower())
+        self.assertIn("raw.githubusercontent.com", res["error"])
+        self.assertIn("--mirror", res["error"])
+        self.assertFalse(self.out.exists())
+
+    def test_text_protects_spec_text_file_and_font_from_overwrite(self):
+        import install_fonts as fm
+        tf = self.dir / "msg.txt"
+        tf.write_text("SAFE", encoding="utf-8")
+        spec = self.dir / "layout.json"
+        spec.write_text(json.dumps({
+            "auto_fit": True,
+            "layers": [{"text_file": str(tf), "font_size": 28}],
+        }), encoding="utf-8")
+        # Default JSON sidecar for layout.png would be layout.json (same as --spec) -> must reject!
+        res = self.invoke(["text", "render", "--spec", spec, "--out", self.dir / "layout.png"], 1)
+        self.assertIn("alias", res["error"].lower())
+        self.assertEqual(json.loads(spec.read_text(encoding="utf-8"))["auto_fit"], True)
+
+        # Explicit --json-out colliding with --text-file -> must reject!
+        res2 = self.invoke(["text", "render", "--spec", spec, "--out", self.out, "--json-out", tf], 1)
+        self.assertIn("alias", res2["error"].lower())
+        self.assertEqual(tf.read_text(encoding="utf-8"), "SAFE")
+
+        # Explicit --json-out colliding with resolved font path -> must reject!
+        local_font = Path(fm.resolve_font_spec(None, text="SAFE")["path"])
+        copied_font = self.dir / ("copy" + local_font.suffix)
+        copied_font.write_bytes(local_font.read_bytes())
+        before_font = copied_font.read_bytes()
+        res3 = self.invoke([
+            "text", "render", "--auto-fit", "--text", "SAFE",
+            "--font", copied_font, "--out", self.out, "--json-out", copied_font,
+        ], 1)
+        self.assertIn("alias", res3["error"].lower())
+        self.assertEqual(copied_font.read_bytes(), before_font)
+
+    def test_text_rotation_preserves_straight_rgba_colors(self):
+        # Uniform translucent sprite rotated 30 deg must preserve RGB without double-premultiplication drift.
+        sprite = np.full((48, 48, 4), (192, 128, 64, 16), dtype=np.uint8)
+        rot = cli._rotate_rgba_sprite(sprite, 30.0)
+        cy, cx = rot.shape[0] // 2, rot.shape[1] // 2
+        center = rot[cy, cx]
+        self.assertLessEqual(abs(int(center[0]) - 192), 4)
+        self.assertLessEqual(abs(int(center[1]) - 128), 4)
+        self.assertLessEqual(abs(int(center[2]) - 64), 4)
+        self.assertLessEqual(abs(int(center[3]) - 16), 2)
+
+    def test_text_auto_fit_anchors_multilayer_replay_and_preserve_guard(self):
+        # Non-center anchor with auto-fit must not clip.
+        out_lt = self.dir / "lt.png"
+        r_lt = self.invoke([
+            "text", "render", "--auto-fit", "--auto-fit-padding", "10",
+            "--anchor", "lt", "--text", "HELLO WORLD", "--font-size", "32", "--out", out_lt,
+        ], 0)
+        self.assertFalse(r_lt["metrics"]["any_clipped"])
+        # Replaying auto-fit recipe with longer text must expand cleanly without clipping.
+        out_long = self.dir / "long.png"
+        r_long = self.invoke([
+            "text", "render", "--recipe", r_lt["json_out"],
+            "--text", "HELLO WORLD EXTENDED LONG TITLE", "--out", out_long,
+        ], 0)
+        self.assertFalse(r_long["metrics"]["any_clipped"])
+        self.assertGreater(r_long["canvas_size"][0], r_lt["canvas_size"][0])
+
+        # Multi-layer auto-fit must compute union of all placed layers.
+        spec = self.dir / "multi_af.json"
+        spec.write_text(json.dumps({
+            "auto_fit": True,
+            "auto_fit_padding": 10,
+            "layers": [
+                {"text": "A", "font_size": 24, "pos": [20, 20], "anchor": "lt"},
+                {"text": "B", "font_size": 24, "pos": [200, 140], "anchor": "lt"},
+            ],
+        }), encoding="utf-8")
+        out_m = self.dir / "multi_af_out.png"
+        r_m = self.invoke(["text", "render", "--spec", spec, "--out", out_m], 0)
+        self.assertFalse(r_m["metrics"]["any_clipped"])
+        self.assertGreater(r_m["canvas_size"][0], 180)
+        self.assertGreater(r_m["canvas_size"][1], 120)
+
+        # Contradictory flags and preserve mode on transparent canvas must fail cleanly.
+        self.assertEqual(self.invoke([
+            "text", "render", "--auto-fit", "--canvas-size", "200", "200",
+            "--text", "X", "--out", self.out,
+        ], 1)["status"], "error")
+        self.assertEqual(self.invoke([
+            "text", "render", "--auto-fit", "--base-alpha-mode", "preserve",
+            "--text", "X", "--out", self.out,
+        ], 1)["status"], "error")
+
+    def test_text_negative_spacing_vertical_and_malformed_recipes(self):
+        # Tight vertical W and negative letter spacing must not clip glyphs internally.
+        out_v = self.dir / "vert_w.png"
+        rv = self.invoke([
+            "text", "render", "--auto-fit", "--auto-fit-padding", "4",
+            "--direction", "vertical", "--line-spacing", "0.5",
+            "--text", "W", "--font-size", "96", "--out", out_v,
+        ], 0)
+        out_h = self.dir / "horiz_w.png"
+        rh = self.invoke([
+            "text", "render", "--auto-fit", "--auto-fit-padding", "4",
+            "--text", "W", "--font-size", "96", "--out", out_h,
+        ], 0)
+        self.assertEqual(rv["canvas_size"][0], rh["canvas_size"][0])
+
+        # Raw recipe overrides: --text must win over recipe text_file; --pos-frac must win over recipe pos.
+        tf = self.dir / "old.txt"
+        tf.write_text("OLD", encoding="utf-8")
+        raw_rec = self.dir / "raw_rec.json"
+        raw_rec.write_text(json.dumps({
+            "original": str(self.base),
+            "text_file": str(tf),
+            "pos": [10, 10],
+            "font_size": 24,
+        }), encoding="utf-8")
+        over_out = self.dir / "over.png"
+        r_over = self.invoke([
+            "text", "render", "--recipe", raw_rec, "--text", "NEW",
+            "--pos-frac", "0.5", "0.5", "--out", over_out,
+        ], 0)
+        self.assertEqual(r_over["layers"][0]["lines"], ["NEW"])
+        self.assertEqual(r_over["layers"][0]["anchor_xy"], [160.0, 100.0])
+
+        # Multi-layer recipe rejects ambiguous single-layer CLI overrides.
+        ml_rec = self.dir / "ml_rec.json"
+        ml_rec.write_text(json.dumps({
+            "original": str(self.base),
+            "layers": [
+                {"text": "A", "font_size": 24, "pos": [60, 60]},
+                {"text": "B", "font_size": 24, "pos": [180, 60]},
+            ],
+        }), encoding="utf-8")
+        self.assertEqual(self.invoke([
+            "text", "render", "--recipe", ml_rec, "--text", "C", "--out", self.out,
+        ], 1)["status"], "error")
+
+        # Malformed recipe types & invalid color/weight/shadow-offset must return JSON error (exit 1), never TypeError.
+        for bad_obj in (
+            {"auto_fit": True, "layers": [None]},
+            {"auto_fit": True, "text": "A", "font": 123},
+            {"auto_fit": True, "text": "A", "text_file": 2},
+            {"auto_fit": True, "text": "A", "color": "#-1FF00"},
+            {"auto_fit": True, "text": "A", "weight": "-100"},
+            {"auto_fit": True, "text": "A", "shadow_offset": [9999, 0]},
+        ):
+            with self.subTest(bad_obj=bad_obj):
+                bp = self.dir / "bad_type.json"
+                bp.write_text(json.dumps(bad_obj), encoding="utf-8")
+                res = self.invoke(["text", "render", "--recipe", bp, "--out", self.out], 1)
+                self.assertEqual(res["status"], "error")
+
+
+class FontManagerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = ROOT / "temp"
+        if not cls.scratch.exists():
+            cls.scratch.mkdir()
+            cls.addClassCleanup(cls.scratch.rmdir)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=self.scratch)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.font_dir = self.dir / "os_fonts"
+
+    def invoke_cli(self, args, code):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            status = cli.main(list(map(str, args)))
+        self.assertEqual(status, code, stdout.getvalue())
+        return json.loads(stdout.getvalue(), parse_constant=self.fail)
+
+    def _real_system_font(self) -> tuple[Path, str]:
+        import install_fonts as fm
+        resolved = fm.resolve_font_spec(None, text="Hello")
+        return Path(resolved["path"]), resolved["family"]
+
+    def test_catalog_file_matches_builtin_and_presets_valid(self):
+        import install_fonts as fm
+        ref_path = ROOT / "skills" / "image-compose-cli" / "references" / "open-source-fonts.json"
+        disk_cat = json.loads(ref_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk_cat["description"], fm.BUILTIN_CATALOG["description"])
+        self.assertEqual(disk_cat["fonts"], fm.BUILTIN_CATALOG["fonts"])
+        self.assertEqual(disk_cat["presets"], fm.BUILTIN_CATALOG["presets"])
+        font_ids = {f["id"] for f in disk_cat["fonts"]}
+        self.assertEqual(len(font_ids), len(disk_cat["fonts"]))
+        for pid, pinfo in disk_cat["presets"].items():
+            for fid in pinfo["fonts"]:
+                self.assertIn(fid, font_ids, f"Preset {pid} references unknown font {fid}")
+
+    def test_fonts_check_search_invariance_and_exact_family_matching(self):
+        import install_fonts as fm
+        with patch.object(fm, "get_system_font_dirs", return_value=[]):
+            chk = self.invoke_cli(["fonts", "check", "--lang", "all", "--dir", self.font_dir], 0)
+            self.assertEqual(chk["status"], "ok")
+            self.assertEqual(chk["open_source_installed_count"], 0)
+            self.assertEqual(chk["open_source_total_count"], 10)
+            self.assertIn("quick", chk["presets"])
+            self.assertIn("--mirror", chk["install_commands"]["mirror_preset"])
+            self.assertIn("mirror", chk["agent_guidance"].lower())
+            self.assertIn("cjk_highlights", chk["system_fonts_summary"])
+
+        # Exact matching: "Roboto Mono" must NOT satisfy catalog entry "roboto",
+        # while a real valid font matching "inter" must remain counted even with --search.
+        real_path, real_family = self._real_system_font()
+        fake_sys = self.dir / "sys_fonts"
+        fake_sys.mkdir()
+        # Write a valid SFNT file named RobotoMono-Regular.ttf and patch its inspected family to Roboto Mono.
+        mono_path = fake_sys / "RobotoMono-Regular.ttf"
+        mono_path.write_bytes(real_path.read_bytes())
+        inter_path = fake_sys / "Inter-Regular.ttf"
+        inter_path.write_bytes(real_path.read_bytes())
+
+        orig_inspect = fm._inspect_sfnt_file
+
+        def _fake_inspect(p: Path):
+            info = orig_inspect(p)
+            if info is None:
+                return None
+            if p.name == "RobotoMono-Regular.ttf":
+                return {**info, "family": "Roboto Mono", "is_variable": False}
+            if p.name == "Inter-Regular.ttf":
+                return {**info, "family": "Inter", "is_variable": True}
+            return info
+
+        with patch.object(fm, "get_system_font_dirs", return_value=[fake_sys]), \
+             patch.object(fm, "_inspect_sfnt_file", side_effect=_fake_inspect):
+            chk_all = self.invoke_cli(["fonts", "check", "--lang", "all", "--dir", self.font_dir], 0)
+            by_id = {f["id"]: f for f in chk_all["open_source_fonts"]}
+            self.assertFalse(by_id["roboto"]["installed"])
+            self.assertTrue(by_id["inter"]["installed"])
+            self.assertEqual(by_id["inter"]["installed_source"], "system")
+            self.assertTrue(by_id["inter"]["installed_is_variable"])
+            # --search must NOT alter open_source_installed_count.
+            chk_search = self.invoke_cli(["fonts", "check", "--lang", "all", "--search", "oswald", "--dir", self.font_dir], 0)
+            self.assertEqual(chk_search["open_source_installed_count"], 1)
+
+        lst = self.invoke_cli(["fonts", "list", "--lang", "en", "--dir", self.font_dir], 0)
+        self.assertEqual(lst["status"], "ok")
+        self.assertTrue(all("Latin" in f["scripts"] and "CJK-SC" not in f["scripts"] for f in lst["open_source_fonts"]))
+
+    def test_mirror_url_transform_and_scheme_validation(self):
+        import install_fonts as fm
+        raw = "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf"
+        self.assertEqual(fm.apply_mirror_url(raw, None), raw)
+        self.assertEqual(
+            fm.apply_mirror_url(raw, "https://mirror.example/"),
+            "https://mirror.example/" + raw,
+        )
+        self.assertEqual(
+            fm.apply_mirror_url(raw, "https://cdn.example/proxy?u={url}"),
+            "https://cdn.example/proxy?u=" + raw,
+        )
+        self.assertEqual(
+            fm.apply_mirror_url(raw, "https://raw-mirror.example/{path}"),
+            "https://raw-mirror.example/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
+        )
+        for bad_mirror in ("file:///etc/passwd#", "ftp://mirror.example/", "https://m.example/{url}/{path}"):
+            with self.subTest(bad_mirror=bad_mirror), self.assertRaises(ValueError):
+                fm.apply_mirror_url(raw, bad_mirror)
+
+    def test_install_validation_incomplete_read_and_non_utf8_stdout(self):
+        import http.client
+        import install_fonts as fm
+        import urllib.error
+
+        real_font_path, real_family = self._real_system_font()
+        real_bytes = real_font_path.read_bytes()
+
+        # 1. Dry-run with mirror makes no filesystem writes and redacts query credentials.
+        with patch.object(fm, "get_system_font_dirs", return_value=[]):
+            dry = self.invoke_cli([
+                "fonts", "install", "--install", "inter",
+                "--dir", self.font_dir, "--mirror", "https://user:secret@mirror.example/?token=abc", "--dry-run",
+            ], 0)
+            self.assertEqual(dry["status"], "dry_run")
+            self.assertNotIn("secret", dry["planned"][0]["effective_url"])
+            self.assertNotIn("token=abc", dry["planned"][0]["effective_url"])
+            self.assertFalse(self.font_dir.exists())
+
+        class _FakeResp:
+            def __init__(self, payload: bytes, content_length: int | None = None, fail_after_first: bool = False):
+                self._bio = io.BytesIO(payload)
+                self.status = 200
+                self.headers = {"Content-Length": str(content_length)} if content_length is not None else {}
+                self._fail_after_first = fail_after_first
+                self._reads = 0
+            def read(self, n=-1):
+                self._reads += 1
+                if self._fail_after_first and self._reads >= 2:
+                    raise http.client.IncompleteRead(b"partial", 1024)
+                return self._bio.read(n)
+            def geturl(self):
+                return "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        # 2. Corrupt magic-valid zero-filled payload MUST be rejected (not poison cache).
+        zero_corrupt = b"\x00\x01\x00\x00" + b"\x00" * 4096
+        with patch.object(fm, "get_system_font_dirs", return_value=[]), \
+             patch.object(fm.urllib.request, "urlopen", side_effect=lambda req, timeout=45: _FakeResp(zero_corrupt)):
+            corrupt_res = self.invoke_cli(["fonts", "install", "--install", "inter", "--dir", self.font_dir], 1)
+            self.assertEqual(corrupt_res["status"], "error")
+            self.assertTrue(corrupt_res["suggest_mirror"])
+            self.assertFalse((self.font_dir / "Inter[opsz,wght].ttf").exists())
+            self.assertEqual(list(self.font_dir.glob("*.part")), [])
+
+        # 3. Valid real TTF with matching catalog family installs cleanly; second run skips; truncated --force preserves good file.
+        orig_load = fm.load_catalog
+
+        def _patched_catalog():
+            cat = orig_load()
+            for f in cat["fonts"]:
+                if f["id"] == "inter":
+                    f["aliases"] = list(f.get("aliases", [])) + [real_family]
+            return cat
+
+        with patch.object(fm, "get_system_font_dirs", return_value=[]), \
+             patch.object(fm, "load_catalog", side_effect=_patched_catalog):
+            with patch.object(fm.urllib.request, "urlopen", side_effect=lambda req, timeout=45: _FakeResp(real_bytes, len(real_bytes))):
+                ok = self.invoke_cli(["fonts", "install", "--install", "inter", "--dir", self.font_dir], 0)
+                self.assertEqual(ok["status"], "ok")
+                self.assertEqual(len(ok["installed"]), 1)
+                installed_path = Path(ok["installed"][0]["path"])
+                self.assertTrue(installed_path.is_file())
+                skip = self.invoke_cli(["fonts", "install", "--install", "inter", "--dir", self.font_dir], 0)
+                self.assertEqual(len(skip["skipped"]), 1)
+
+            # Truncated --force download must fail AND preserve the existing valid font file.
+            with patch.object(fm.urllib.request, "urlopen", side_effect=lambda req, timeout=45: _FakeResp(real_bytes[:4096], len(real_bytes))):
+                trunc = self.invoke_cli(["fonts", "install", "--install", "inter", "--force", "--dir", self.font_dir], 1)
+                self.assertEqual(trunc["status"], "error")
+                self.assertEqual(installed_path.read_bytes(), real_bytes)
+                self.assertEqual(list(self.font_dir.glob("*.part")), [])
+
+            # IncompleteRead mid-stream must be caught, return structured JSON with suggest_mirror, and clean up temp file.
+            with patch.object(fm.urllib.request, "urlopen", side_effect=lambda req, timeout=45: _FakeResp(real_bytes, len(real_bytes), fail_after_first=True)):
+                inc = self.invoke_cli(["fonts", "install", "--install", "roboto", "--dir", self.font_dir], 1)
+                self.assertEqual(inc["status"], "error")
+                self.assertTrue(inc["suggest_mirror"])
+                self.assertEqual(list(self.font_dir.glob("*.part")), [])
+
+        # 4. Network timeout -> structured error + mirror prompt.
+        with patch.object(fm, "get_system_font_dirs", return_value=[]), \
+             patch.object(fm.urllib.request, "urlopen", side_effect=urllib.error.URLError("timed out")):
+            net = self.invoke_cli(["fonts", "install", "--install", "oswald", "--dir", self.font_dir], 1)
+            self.assertEqual(net["status"], "error")
+            self.assertTrue(net["suggest_mirror"])
+            self.assertIn("timed out", net["failed"][0]["error"])
+
+        # 5. Narrow CP1252 stdout encoding must not crash with UnicodeEncodeError on Chinese display names.
+        raw_buf = io.BytesIO()
+        cp1252_stream = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+        fm.emit_json({"display_name": "Noto Sans SC (思源黑体)"}, stream=cp1252_stream)
+        cp1252_stream.flush()
+        parsed = json.loads(raw_buf.getvalue().decode("cp1252"))
+        self.assertEqual(parsed["display_name"], "Noto Sans SC (思源黑体)")
+
+
 if __name__ == "__main__":
     unittest.main()

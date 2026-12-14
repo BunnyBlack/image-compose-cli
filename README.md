@@ -1,8 +1,8 @@
 # image-compose-cli
 
-A lightweight, **Photoshop-free CLI + Agent Skill** for deterministic image compositing and curved-surface decal placement — built specifically for AI Agents to drive in a 1–3 round visual closed loop.
+A lightweight, **Photoshop-free CLI + Agent Skill** for deterministic image compositing, curved-surface decal placement, lossless Gaussian blur, and typography — built specifically for AI Agents to drive in a 1–3 round visual closed loop.
 
-Wrap transparent PNG decals (logos on bottles/packaging, emblems on apparel, tattoos/markings on curved surfaces) onto illustrations or photographs with a horizontal circular arc and a parabolic vertical bulge, or stage multiple gradient-backdrop subjects together with color-unmixed alpha matting, Z-order overlap, and seamless backdrop reconstruction. The decal renderer projects the surface through a perspective camera, filters premultiplied color with mipmaps and tiled supersampling, and applies highlight and visibility masks. Every decal render reopens the full-resolution PNG, verifies every channel against the in-memory composite and checks zero-coverage pixels against the original. Exporting the coverage mask is optional.
+Wrap transparent PNG decals (logos on bottles/packaging, emblems on apparel, markings on curved surfaces) onto illustrations or photographs with a horizontal circular arc and a parabolic vertical bulge, stage multiple gradient-backdrop subjects together with color-unmixed alpha matting and Z-order overlap, apply full-canvas or masked/ROI Gaussian blur (in sRGB or linear light, with premultiplied RGBA handling), or composite crisp multi-line/vertical typography onto images or transparent PNG decals using local system fonts plus on-demand open-source Google Fonts. Every lossless `render` reopens the full-resolution PNG, verifies every channel against the in-memory composite, and asserts zero modifications outside the effective alpha/coverage mask.
 
 ## Why CLI + Skill?
 
@@ -20,9 +20,12 @@ image-compose-cli/
 │   └── image-compose-cli/
 │       ├── SKILL.md                                  # Standalone Agent Skill specification
 │       ├── scripts/
-│       │   └── image_compose.py                      # Self-contained CLI script
+│       │   ├── image_compose.py                      # Main CLI (decal, stage, blur, text, fonts)
+│       │   └── install_fonts.py                      # Local font scanner & on-demand Google Fonts installer
 │       └── references/
-│           └── decal-perspective-and-blending.md     # Options, metrics, presets & troubleshooting
+│           ├── decal-perspective-and-blending.md     # Decal options, metrics, presets & troubleshooting
+│           ├── blur-and-text-guide.md                # Blur, typography & font workflow reference
+│           └── open-source-fonts.json                # Curated Google Fonts metadata & GitHub links (no binaries)
 ├── tests/test_image_compose.py                       # Synthetic unittest suite
 ├── LICENSE
 └── README.md
@@ -84,6 +87,49 @@ image-compose stage \
   --overlap-shadow 0.22 --overlap-shadow-radius 24 \
   --out temp/work/staged_group.png \
   --json-out temp/work/staged_group.json
+```
+
+### 4. Lossless Gaussian blur (`blur preview` / `blur render`)
+
+Blur the full canvas, a rounded ROI, polygon regions, or an external mask (use `--invert-mask` to keep a foreground subject sharp while blurring the background):
+
+```bash
+image-compose blur preview \
+  --original temp/work/base.png \
+  --roi 120 80 680 420 --corner-radius 16 --feather 12 --radius 18 \
+  --out temp/work/blur_preview.png
+
+image-compose blur render \
+  --recipe temp/work/blur_preview.json \
+  --out temp/work/blur_final.png \
+  --mask-out temp/work/blur_mask.png
+```
+
+### 5. Local + open-source Google Fonts check & typography (`fonts` / `text`)
+
+No font binaries are vendored in this repository. Inspect local system fonts and curated Google Fonts (`https://github.com/google/fonts`, SIL OFL 1.1) before installing on demand (with optional `--mirror` support if GitHub is slow):
+
+```bash
+# Check local system fonts & curated open-source font status (no network calls)
+image-compose fonts check --lang all
+
+# Install the lightweight quick preset (~19.6 MB, Noto Sans SC + 6 EN variable fonts)
+python skills/image-compose-cli/scripts/install_fonts.py --preset quick
+# Or via a user-provided mirror prefix:
+python skills/image-compose-cli/scripts/install_fonts.py --preset quick --mirror https://your-mirror.example/
+
+# Preview typography with coordinate rulers, anchor crosshair, and tight bbox
+image-compose text preview \
+  --original temp/work/base.png \
+  --text "Hello World" --font inter --font-size 64 --weight 700 \
+  --color "#FFFFFF" --shadow-offset 0 4 --shadow-blur 8 \
+  --pos-frac 0.5 0.85 --anchor mb \
+  --out temp/work/text_preview.png
+
+# Full-resolution lossless render (or omit --original and use --auto-fit for a transparent decal PNG)
+image-compose text render \
+  --recipe temp/work/text_preview.json \
+  --out temp/work/text_final.png
 ```
 
 Supply single-frame, 8-bit RGB or RGBA images for the original and decal. PNG is the recommended interchange format. Visibility masks must also be single-frame. Preview sheets use the raw decoded pixel orientation without EXIF rotation and display transparency over a checkerboard. Both `--supersample` and `--preview-scale` accept integers from 1 through 16.

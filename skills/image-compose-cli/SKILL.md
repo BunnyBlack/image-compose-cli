@@ -1,14 +1,17 @@
 ---
 name: image-compose-cli
-description: Use when projecting decals onto curved surfaces in illustrations or photos, adjusting perspective or occlusion, or verifying a lossless composite against its exported coverage mask.
+description: Use when projecting decals onto curved surfaces, staging multi-subject composites, applying lossless full/masked Gaussian blur, adding typography overlays or transparent text PNGs, or checking and installing open-source Google Fonts for text rendering.
 ---
 
-# Image Compose CLI（非 PS 确定性融合与曲面贴图技能）
+# Image Compose CLI（非 PS 确定性融合、高斯模糊与排版技能）
 
-面向 AI Agent 直接用脚本操控的**纯确定性图像融合 CLI + Skill**，零重型 GUI 依赖（纯 `NumPy + Pillow`，无需 Photoshop、ImageMagick、GIMP 或 GPU 重绘）。核心原则：**只改动目标有效 Alpha 覆盖的像素，其余全画布逐像素 0 改动**；通过“2×2 四宫格诊断图 + 结构化 JSON 指标”支持 Agent 在 **1–3 轮内闭环调准**。
+面向 AI Agent 直接用脚本操控的**纯确定性图像融合 CLI + Skill**，零重型 GUI 依赖（纯 `NumPy + Pillow`，无需 Photoshop、ImageMagick、GIMP 或 GPU 重绘）。核心原则：**只改动目标有效 Alpha 覆盖的像素，其余全画布逐像素 0 改动**；通过“诊断预览图 + 结构化 JSON 指标”支持 Agent 在 **1–3 轮内闭环调准**。
 
 - **主 CLI 脚本**：[scripts/image_compose.py](scripts/image_compose.py)（安装后亦可使用 `image-compose` 命令）
-- **详细参数与排错手册**：[references/decal-perspective-and-blending.md](references/decal-perspective-and-blending.md)
+- **独立字体检查/安装脚本**：[scripts/install_fonts.py](scripts/install_fonts.py)（纯标准库，亦可经 `image-compose fonts` 调用）
+- **贴花参数与排错手册**：[references/decal-perspective-and-blending.md](references/decal-perspective-and-blending.md)
+- **模糊、排版与字体指南**：[references/blur-and-text-guide.md](references/blur-and-text-guide.md)
+- **开源字体清单（纯元数据，不含字体文件）**：[references/open-source-fonts.json](references/open-source-fonts.json)
 
 ---
 
@@ -16,8 +19,11 @@ description: Use when projecting decals onto curved surfaces in illustrations or
 
 | 模块（子命令） | 状态 | 适用任务 |
 | --- | --- | --- |
-| **`decal`（`preview` / `render`）** | **可用** | 将透明 PNG 贴花（瓶身/罐体 Logo、包装标签、衣面徽记/印花、皮肤纹样/贴纸）按 水平圆弧柱面与纵向抛物线微凸的透视包裹到目标曲面，叠加高光自适应融合与遮挡裁切 |
+| **`decal`（`preview` / `render`）** | **可用** | 将透明 PNG 贴花（瓶身/罐体 Logo、包装标签、衣面徽记/印花、皮肤纹样/贴纸）按水平圆弧柱面与纵向抛物线微凸的透视包裹到目标曲面，叠加高光自适应融合与遮挡裁切 |
 | **`stage`** | **可用** | 多主体纯色/渐变背景精确抠像（2D 双线性背景场估算＋平坦内部孔洞识别＋半透边缘颜色反解去溢色）＋ Z 轴前后交叉叠放与柔和接触投影 ＋ 统一无缝防色带渐变底图重建与高分辨率无损裁切 |
+| **`blur`（`preview` / `render`）** | **可用** | 确定性浮点高斯模糊（全图、圆角 ROI、多边形选区、外部掩膜或 `--invert-mask` 背景虚化 + 边缘羽化 + `srgb/linear` + 预乘 Alpha 防黑边），选区外逐像素 0 改动 |
+| **`text`（`preview` / `render`）** | **可用** | 确定性文字排版叠图或独立透明文字 PNG 导出（`--auto-fit` / `--canvas-size`，可直接喂给 `decal` 曲面贴合）；支持可变字体字重、中英文自动换行、横/竖排、字距、旋转、描边、投影、外发光、圆角底牌与多图层 `--spec` |
+| **`fonts`（`check` / `list` / `install`）** | **可用** | 扫描本机系统字体并核对精选 Google 开源字体（SIL OFL 1.1）安装状态，提供官方 GitHub 下载链接、按需安装脚本与可选 `--mirror` 镜像加速 |
 | **`through-cloth`**（规划中） | 待扩展 | 隔半透薄纱/织物透纹（确定性微散射柔化 + 织物暗部乘法 + 遮挡边界） |
 | **`blend` / `color-match`**（规划中） | 待扩展 | 多图层确定性混合、色温/环境光匹配、局部高光与阴影迁移 |
 | **`blender-decal`**（二期后端） | 待扩展 | 当姿态超出 2D 圆柱闸门（`|yaw|>35°`、深折痕挤压、大侧转扭曲）时，无头 Blender 渲染透明贴花通道再走同一套遮挡合成 |
@@ -32,7 +38,65 @@ description: Use when projecting decals onto curved surfaces in illustrations or
 4. **绝不对贴花本体做大半径羽化**：仅对显式遮挡边界（`--occluder` / `--visible-mask`）做约 `1.5 px` 微羽化；`render` 强制断言 `metrics.full_pixels_changed_outside_alpha == 0`。
 5. **严守姿态闸门**：`decal` 仅覆盖正面至中度三分之四视角（`|yaw| ≤ 35°`、`|pitch| ≤ 25°`、`|roll| ≤ 30°`、无严重前折挤压）；超界返回 `pose_out_of_range`（退出码 `2`）。显式 `--allow-out-of-range` 可覆盖闸门，重放时用 `--no-allow-out-of-range` 恢复角度检查。
 6. **临时与试验输出统一落盘工作目录 `temp/<job>/`**：每轮均从同一张干净原图重算，绝不把已叠加草图喂回下一轮。
-7. **维护通用性红线**：维护或扩展本 CLI + Skill 时，**严禁引入任何下游项目专属资源、图片素材、私有路径、特定角色/作品名称或业务特化描述**；所有新增子命令、参数与示例须保持领域中立通用，业务特化封装仅留在调用方仓库内。
+7. **维护通用性红线**：维护或扩展本 CLI + Skill 时，**严禁引入任何下游项目专属资源、图片素材、二进制字体文件、私有路径、特定角色/作品名称或业务特化描述**；所有新增子命令、参数与示例须保持领域中立通用，业务特化封装仅留在调用方仓库内。
+8. **加文字前必须先检查字体并询问用户（禁止静默联网下载）**：
+   - 执行任何 `text` 任务前，必须先运行 `python -B skills/image-compose-cli/scripts/install_fonts.py --check --lang <zh|en|all>`（或 `image-compose fonts check`）；
+   - 向用户清晰列出**本机已检测字体**与**开源字体清单状态（含风格、体积、1–2 分钟内可下完的分层预设、官方 GitHub 链接）**；
+   - **明确询问用户两件事**：（1）使用本机字体还是安装指定开源字体/预设；（2）若安装开源字体，直连 GitHub 官方源还是通过自定义镜像（`--mirror`）/代理下载；
+   - 若安装过程出现网络超时或失败（JSON 返回 `suggest_mirror: true`），必须向用户说明失败原因并**提示是否改用 `--mirror` 镜像/代理重试**、手动通过官方链接下载，或先改用本机系统字体。
+
+---
+
+## 高斯模糊与加文字标准工作流（`blur` / `text` / `fonts`）
+
+### 1. 高斯模糊（`blur preview` → `blur render`）
+
+```bash
+# 局部或背景虚化先看 2x2 诊断图（标尺 + 选区掩膜 + 结果 + 左右分屏对比）
+python -B skills/image-compose-cli/scripts/image_compose.py blur preview \
+  --original temp/<job>/base.png \
+  --roi 120 80 680 420 --corner-radius 16 --feather 12 --radius 18 \
+  --out temp/<job>/blur_preview.png
+
+# 确认选区与强度后全分辨率无损输出（强制校验选区外像素 0 改动）
+python -B skills/image-compose-cli/scripts/image_compose.py blur render \
+  --recipe temp/<job>/blur_preview.json \
+  --out temp/<job>/blur_final.png \
+  --mask-out temp/<job>/blur_mask.png
+```
+
+主体保持清晰、背景全虚化：将主体掩膜传给 `--mask <subject_mask.png>` 并加上 `--invert-mask --feather 6 --blend-space linear`。
+
+### 2. 检查字体 & 询问安装开源字体（`fonts` / `install_fonts.py`）
+
+```bash
+# 第 0 步：检查本机字体与开源字体安装状态（纯本地检查，不联网）
+python -B skills/image-compose-cli/scripts/install_fonts.py --check --lang all
+
+# 仅在用户明确同意后执行安装（支持 quick ~19.6MB / en ~2.7MB / zh-light ~28.6MB / all ~55.2MB 或指定字体 ID）：
+python -B skills/image-compose-cli/scripts/install_fonts.py --preset quick
+# 如用户选择走镜像：
+python -B skills/image-compose-cli/scripts/install_fonts.py --preset quick --mirror <MIRROR_PREFIX_OR_TEMPLATE>
+```
+
+### 3. 加文字与透明文字贴图（`text preview` → `text render`）
+
+```bash
+# 第 1 轮：生成带坐标标尺、锚点十字与文字紧包围盒的双联诊断图（中文长文推荐 --text-file）
+python -B skills/image-compose-cli/scripts/image_compose.py text preview \
+  --original temp/<job>/base.png \
+  --text "标题示例" --font noto-sans-sc --font-size 64 --weight 700 \
+  --color "#FFFFFF" --shadow-offset 0 4 --shadow-blur 8 \
+  --pos-frac 0.5 0.85 --anchor mb --max-width 800 \
+  --out temp/<job>/text_preview.png
+
+# 第 2 轮：核对 JSON 中 text_bbox 与 any_clipped 后全分辨率无损出图
+python -B skills/image-compose-cli/scripts/image_compose.py text render \
+  --recipe temp/<job>/text_preview.json \
+  --out temp/<job>/text_final.png
+```
+
+若需要把文字贴到瓶身/衣物等曲面上：去掉 `--original`，改传 `--auto-fit` 渲染出透明底 RGBA 文字 PNG，再喂给 `decal preview/render`。完整参数见 [模糊、排版与字体指南](references/blur-and-text-guide.md)。
 
 ---
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "image-compose-cli"
-version = "0.1.0"
-description = "Deterministic, Photoshop-free CLI + Agent Skill for curved-surface decal projection and lossless image compositing."
+version = "0.2.0"
+description = "Deterministic, Photoshop-free CLI + Agent Skill for curved-surface decal projection, Gaussian blur, typography, and lossless image compositing."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -19,7 +19,7 @@ dependencies = [
 image-compose = "image_compose:main"
 
 [tool.setuptools]
-py-modules = ["image_compose"]
+py-modules = ["image_compose", "install_fonts"]
 
 [tool.setuptools.package-dir]
 "" = "skills/image-compose-cli/scripts"

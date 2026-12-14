@@ -1,4 +1,4 @@
-"""Deterministic image-compositing CLI: curved-surface decal projection and multi-subject stage compositing."""
+"""Deterministic image-compositing CLI: decal projection, stage compositing, Gaussian blur, and typography."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+import install_fonts
 
 
 MAX_YAW_DEG = 35.0
@@ -1527,6 +1529,1513 @@ def run_stage(params: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+def _rgba_on_checkerboard(pixels_u8: np.ndarray, origin_xy: tuple[int, int] = (0, 0)) -> np.ndarray:
+    if pixels_u8.shape[2] == 3:
+        return pixels_u8
+    h, w = pixels_u8.shape[:2]
+    ox, oy = origin_xy
+    yy, xx = np.ogrid[oy : oy + h, ox : ox + w]
+    gray = np.where((xx // 8 + yy // 8) % 2, 192, 216).astype(np.uint8)
+    checker = Image.fromarray(gray).convert("RGB")
+    im = Image.fromarray(pixels_u8)
+    return np.asarray(Image.composite(im.convert("RGB"), checker, im.getchannel("A")))
+
+
+def _draw_canvas_rulers(draw: ImageDraw.ImageDraw, full_w: int, full_h: int, scale: float) -> None:
+    max_dim = max(full_w, full_h)
+    step = 20 if max_dim <= 200 else (50 if max_dim <= 600 else (100 if max_dim <= 1600 else 200))
+    label_every = step * 2
+    for gx in range(0, full_w, step):
+        px = int(round(gx * scale))
+        draw.line([(px, 0), (px, 10)], fill=(255, 255, 0), width=1)
+        if gx % label_every == 0:
+            draw.text((px + 2, 10), str(gx), fill=(255, 255, 0))
+    for gy in range(0, full_h, step):
+        py = int(round(gy * scale))
+        draw.line([(0, py), (10, py)], fill=(255, 255, 0), width=1)
+        if gy % label_every == 0:
+            draw.text((12, max(0, py - 5)), str(gy), fill=(255, 255, 0))
+
+
+def _resolve_module_paths(
+    p: dict[str, Any],
+    mode: str,
+    *,
+    input_keys: tuple[str, ...],
+    required_inputs: tuple[str, ...],
+    output_keys: tuple[str, ...],
+    png_only_outputs: tuple[str, ...],
+    recipe_path: Path | None = None,
+    extra_input_paths: list[tuple[str, Path]] | None = None,
+) -> dict[str, Path]:
+    if mode not in ("preview", "render"):
+        raise ValueError(f"Unknown mode: {mode}")
+    for key in (*required_inputs, "out"):
+        if not p.get(key):
+            raise ValueError(f"Missing --{key.replace('_', '-')} (or provide it in the recipe)")
+    paths: dict[str, Path] = {}
+    if recipe_path is not None:
+        paths["recipe"] = Path(recipe_path).resolve()
+    if extra_input_paths:
+        for label, ep in extra_input_paths:
+            paths[label] = Path(ep).resolve()
+    for key in (*input_keys, *output_keys):
+        if p.get(key) is None:
+            continue
+        if not isinstance(p[key], (str, Path)) or not str(p[key]).strip():
+            raise ValueError(f"{key} must be a path")
+        path = Path(p[key]).expanduser()
+        if key in output_keys:
+            check_output_components(path)
+        paths[key] = path.resolve()
+    if "json_out" not in paths:
+        paths["json_out"] = paths["out"].with_suffix(".json").resolve()
+    for key in output_keys:
+        if key not in paths:
+            continue
+        path = paths[key]
+        check_output_components(path)
+        for other, target in paths.items():
+            if other != key and (target == path or (target.exists() and path.exists() and path.samefile(target))):
+                raise ValueError(f"{key} aliases {other}: {path}")
+            if target in path.parents or path in target.parents:
+                raise ValueError(f"Conflicting file and directory paths for {key} and {other}")
+        if (key in png_only_outputs or (mode == "render" and key == "out")) and path.suffix.lower() != ".png":
+            raise ValueError(f"{key} requires lossless PNG (.png)")
+        if path.is_dir():
+            raise ValueError(f"{key} is a directory: {path}")
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            raise ValueError(f"{key} has a parent that is not a directory: {path}")
+    if mode == "preview":
+        preview_format = Image.registered_extensions().get(paths["out"].suffix.lower())
+        if preview_format not in {"PNG", "JPEG", "WEBP", "BMP", "TIFF"} or preview_format not in Image.SAVE:
+            raise ValueError("Preview output requires PNG, JPEG, WebP, BMP or TIFF")
+    return paths
+
+
+def _load_single_frame_mask(mask_path: Path, expected_wh: tuple[int, int], role: str = "mask") -> np.ndarray:
+    with Image.open(mask_path) as im:
+        if im.mode not in ("1", "L", "RGB", "LA", "RGBA"):
+            raise ValueError(f"Unsupported {role} mode: {im.mode}")
+        check_image_format(im, role, ("1", "L", "RGB", "LA", "RGBA"))
+        if im.size != expected_wh:
+            raise ValueError(f"{role} size {im.size} does not match canvas size {expected_wh}")
+        m = im.convert("L")
+        if "A" in im.getbands():
+            alpha = im.getchannel("A")
+            m = ImageChops.multiply(m, alpha)
+            lo_a, hi_a = alpha.getextrema()
+            # Only treat as an alpha-only cutout when the mask actually carries transparency.
+            if m.getbbox() is None and lo_a < 255 and hi_a > 0:
+                m = alpha
+    return np.asarray(m, dtype=np.float32) / 255.0
+
+
+BLUR_DEFAULTS: dict[str, Any] = dict(
+    radius=12.0,
+    strength=1.0,
+    blend_space="srgb",
+    base_alpha_mode="source-over",
+    corner_radius=0.0,
+    feather=0.0,
+    invert_mask=False,
+    preview_max_dim=960,
+)
+BLUR_CHOICES: dict[str, tuple[str, ...]] = dict(
+    blend_space=("srgb", "linear"),
+    base_alpha_mode=("source-over", "preserve"),
+)
+
+
+def validate_blur_options(options: dict[str, Any]) -> dict[str, Any]:
+    allowed = BLUR_DEFAULTS.keys() | {"original", "out", "json_out", "mask_out", "roi", "regions", "mask"}
+    unknown = options.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown blur recipe option(s): {', '.join(sorted(unknown))}")
+    p = BLUR_DEFAULTS | options
+    for name, default in BLUR_DEFAULTS.items():
+        if isinstance(default, bool):
+            if not isinstance(p[name], bool):
+                raise ValueError(f"{name} must be a boolean")
+        elif isinstance(default, (float, int)):
+            p[name] = finite_number(p[name], name, integer=isinstance(default, int))
+    if not 0.0 <= p["radius"] <= 512.0:
+        raise ValueError("radius must be within [0, 512]")
+    if not 0.0 <= p["strength"] <= 1.0:
+        raise ValueError("strength must be within [0, 1]")
+    if not 0.0 <= p["feather"] <= 512.0:
+        raise ValueError("feather must be within [0, 512]")
+    if not 0.0 <= p["corner_radius"] <= 4096.0:
+        raise ValueError("corner_radius must be within [0, 4096]")
+    if not 64 <= p["preview_max_dim"] <= 4096:
+        raise ValueError("preview_max_dim must be within [64, 4096]")
+    for key, choices in BLUR_CHOICES.items():
+        if p[key] not in choices:
+            raise ValueError(f"{key} must be one of {choices}")
+    if p.get("roi") is not None:
+        p["roi"] = vector(p["roi"], "roi", 4, integer=True)
+    polygons = p.get("regions", [])
+    if polygons is None:
+        polygons = []
+    if not isinstance(polygons, (list, tuple)):
+        raise ValueError("regions must be a list of polygons")
+    p["regions"] = []
+    for poly in polygons:
+        if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+            raise ValueError("Each region polygon must have at least three points")
+        p["regions"].append([vector(point, "region point", 2) for point in poly])
+    return p
+
+
+def build_blur_selection_mask(
+    shape_hw: tuple[int, int],
+    *,
+    roi: list[int] | None,
+    corner_radius: float,
+    regions: list[list[list[float]]],
+    mask_path: Path | None,
+    invert_mask: bool,
+    feather: float,
+) -> np.ndarray:
+    full_h, full_w = shape_hw
+    has_selector = (roi is not None) or bool(regions) or (mask_path is not None)
+    if not has_selector:
+        sel = np.ones((full_h, full_w), dtype=np.float32)
+    else:
+        sel = np.ones((full_h, full_w), dtype=np.float32)
+        if roi is not None:
+            x0, y0, x1, y1 = roi
+            if corner_radius > 0.0:
+                ss = 4
+                rw, rh = x1 - x0, y1 - y0
+                r_img = Image.new("L", (rw * ss, rh * ss), 0)
+                draw = ImageDraw.Draw(r_img)
+                cr = min(corner_radius, 0.5 * min(rw, rh)) * ss
+                draw.rounded_rectangle([0, 0, rw * ss - 1, rh * ss - 1], radius=cr, fill=255)
+                r_box = np.asarray(r_img.resize((rw, rh), Image.Resampling.BOX), dtype=np.float32) / 255.0
+                roi_mask = np.zeros((full_h, full_w), dtype=np.float32)
+                roi_mask[y0:y1, x0:x1] = r_box
+            else:
+                roi_mask = np.zeros((full_h, full_w), dtype=np.float32)
+                roi_mask[y0:y1, x0:x1] = 1.0
+            sel *= roi_mask
+        if regions:
+            ss = 4
+            # Limit supersample on huge canvases so region rasterization stays memory-safe.
+            if full_w * full_h > 4_000_000:
+                ss = 2
+            reg_img = Image.new("L", (full_w * ss, full_h * ss), 0)
+            draw = ImageDraw.Draw(reg_img)
+            bounds = [0, 0, full_w, full_h]
+            for poly in regions:
+                clipped = clip_polygon(poly, bounds, 4)
+                pts = [(x * ss, y * ss) for x, y in clipped]
+                if len(pts) >= 3:
+                    draw.polygon(pts, fill=255)
+            reg_mask = np.asarray(reg_img.resize((full_w, full_h), Image.Resampling.BOX), dtype=np.float32) / 255.0
+            sel *= reg_mask
+        if mask_path is not None:
+            sel *= _load_single_frame_mask(mask_path, (full_w, full_h), role="mask")
+
+    if invert_mask:
+        sel = 1.0 - sel
+    if feather > 0.0:
+        sel = blur_working_pixels(sel, feather)
+    return np.clip(sel, 0.0, 1.0)
+
+
+def apply_gaussian_blur(
+    base_u8: np.ndarray,
+    sel_mask: np.ndarray,
+    *,
+    radius: float,
+    strength: float,
+    blend_space: str,
+    base_alpha_mode: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    full_h, full_w = base_u8.shape[:2]
+    if radius == 0.0 or strength == 0.0 or not np.any(sel_mask > 0.0):
+        return base_u8.copy(), np.zeros((full_h, full_w), dtype=np.float32)
+
+    final_mask = np.clip(sel_mask * strength, 0.0, 1.0).astype(np.float32)
+    validate_mask(final_mask)
+    ys, xs = np.where(final_mask > 0.0)
+    if not xs.size:
+        return base_u8.copy(), np.zeros((full_h, full_w), dtype=np.float32)
+
+    pad = min(max(full_w, full_h), math.ceil(3.0 * radius) + 2)
+    wx0 = max(0, int(xs.min()) - pad)
+    wy0 = max(0, int(ys.min()) - pad)
+    wx1 = min(full_w, int(xs.max()) + 1 + pad)
+    wy1 = min(full_h, int(ys.max()) + 1 + pad)
+
+    win_u8 = base_u8[wy0:wy1, wx0:wx1]
+    win_mask = final_mask[wy0:wy1, wx0:wx1]
+    rgba_over = (win_u8.shape[2] == 4) and (base_alpha_mode == "source-over")
+
+    rgb_f = win_u8[..., :3].astype(np.float32) / 255.0
+    if blend_space == "linear":
+        rgb_f = srgb_to_linear(rgb_f)
+
+    m3 = win_mask[..., None]
+    if win_u8.shape[2] == 4:
+        a_f = win_u8[..., 3].astype(np.float32) / 255.0
+        pre = np.concatenate([rgb_f * a_f[..., None], a_f[..., None]], axis=-1)
+        blur_pre = blur_working_pixels(pre, radius)
+        if rgba_over:
+            out_a = (1.0 - win_mask) * a_f + win_mask * blur_pre[..., 3]
+            out_pre_rgb = (1.0 - m3) * pre[..., :3] + m3 * blur_pre[..., :3]
+            out_rgb = np.divide(
+                out_pre_rgb,
+                out_a[..., None],
+                out=np.zeros_like(rgb_f),
+                where=out_a[..., None] > 1e-6,
+            )
+        else:
+            # Preserve original alpha while weighting blurred RGB by visible alpha so hidden
+            # RGB values behind fully transparent pixels cannot contaminate visible edges.
+            blur_rgb = np.divide(
+                blur_pre[..., :3],
+                blur_pre[..., 3:4],
+                out=rgb_f.copy(),
+                where=blur_pre[..., 3:4] > 1e-6,
+            )
+            out_rgb = (1.0 - m3) * rgb_f + m3 * blur_rgb
+            out_a = None
+    else:
+        blur_rgb = blur_working_pixels(rgb_f, radius)
+        out_rgb = (1.0 - m3) * rgb_f + m3 * blur_rgb
+        out_a = None
+
+    if blend_space == "linear":
+        out_rgb = linear_to_srgb(out_rgb)
+    else:
+        out_rgb = np.clip(out_rgb, 0.0, 1.0)
+
+    out_win = win_u8.copy()
+    out_win[..., :3] = np.rint(out_rgb * 255.0).astype(np.uint8)
+    if rgba_over and out_a is not None:
+        out_win[..., 3] = np.rint(np.clip(out_a, 0.0, 1.0) * 255.0).astype(np.uint8)
+    out_win[win_mask == 0.0] = win_u8[win_mask == 0.0]
+
+    full_out = base_u8.copy()
+    full_out[wy0:wy1, wx0:wx1] = out_win
+    full_out[final_mask == 0.0] = base_u8[final_mask == 0.0]
+    return full_out, final_mask
+
+
+def build_blur_preview_sheet(
+    base_u8: np.ndarray,
+    comp_u8: np.ndarray,
+    final_mask: np.ndarray,
+    *,
+    roi: list[int] | None,
+    regions: list[list[list[float]]],
+    preview_max_dim: int = 960,
+) -> Image.Image:
+    full_h, full_w = base_u8.shape[:2]
+    scale = min(1.0, float(preview_max_dim) / float(max(full_w, full_h)))
+    pw = max(1, int(round(full_w * scale)))
+    ph = max(1, int(round(full_h * scale)))
+    resample = Image.Resampling.LANCZOS if scale < 1.0 else Image.Resampling.NEAREST
+
+    base_rgb = _rgba_on_checkerboard(base_u8)
+    comp_rgb = _rgba_on_checkerboard(comp_u8)
+
+    # Panel 1: original + blue selection tint + rulers + ROI/polygon outlines.
+    p1_arr = base_rgb.astype(np.float32)
+    tint_w = (final_mask * 0.35)[..., None]
+    p1_arr = p1_arr * (1.0 - tint_w) + np.array([40.0, 130.0, 255.0], dtype=np.float32) * tint_w
+    p1 = Image.fromarray(np.clip(p1_arr, 0, 255).astype(np.uint8)).resize((pw, ph), resample)
+    d1 = ImageDraw.Draw(p1)
+    _draw_canvas_rulers(d1, full_w, full_h, scale)
+    if roi is not None:
+        rx0, ry0, rx1, ry1 = roi
+        d1.rectangle([rx0 * scale, ry0 * scale, rx1 * scale, ry1 * scale], outline=(255, 70, 70), width=2)
+    for poly in regions:
+        pts = [(x * scale, y * scale) for x, y in clip_polygon(poly, [0, 0, full_w, full_h], 4)]
+        if len(pts) >= 3:
+            d1.polygon(pts, outline=(255, 70, 70))
+
+    # Panel 2: effective mask.
+    m_u8 = mask_bytes(final_mask)
+    p2 = Image.fromarray(np.stack([m_u8, m_u8, m_u8], axis=-1)).resize((pw, ph), resample)
+
+    # Panel 3: blurred result.
+    p3 = Image.fromarray(comp_rgb).resize((pw, ph), resample)
+
+    # Panel 4: split compare (left original | right blurred).
+    ys, xs = np.where(final_mask > 0.0)
+    split_x = int(round((int(xs.min()) + int(xs.max())) * 0.5)) if xs.size else full_w // 2
+    split_p = max(1, min(pw - 1, int(round(split_x * scale))))
+    p4_base = Image.fromarray(base_rgb).resize((pw, ph), resample)
+    p4 = p3.copy()
+    p4.paste(p4_base.crop((0, 0, split_p, ph)), (0, 0))
+    d4 = ImageDraw.Draw(p4)
+    d4.line([(split_p, 0), (split_p, ph)], fill=(255, 60, 180), width=2)
+    d4.text((6, 6), "ORIG", fill=(255, 255, 0))
+    d4.text((min(pw - 40, split_p + 6), 6), "BLUR", fill=(0, 255, 200))
+
+    pad, header = 8, 24
+    canvas = Image.new("RGB", (pw * 2 + pad * 3, ph * 2 + header * 2 + pad * 3), (24, 24, 28))
+    cd = ImageDraw.Draw(canvas)
+    panels = [
+        ("1. Original + Selection & Rulers", p1, pad, pad),
+        ("2. Effective Blur Mask", p2, pad * 2 + pw, pad),
+        ("3. Blurred Result", p3, pad, pad * 2 + header + ph),
+        ("4. Split Compare (Orig | Blur)", p4, pad * 2 + pw, pad * 2 + header + ph),
+    ]
+    for title, im_p, ox, oy in panels:
+        cd.text((ox + 4, oy + 4), title, fill=(235, 235, 240))
+        canvas.paste(im_p, (ox, oy + header))
+    return canvas
+
+
+def run_blur(params: dict[str, Any], mode: str, *, recipe_path: Path | None = None) -> dict[str, Any]:
+    p = validate_blur_options(params)
+    paths = _resolve_module_paths(
+        p,
+        mode,
+        input_keys=("original", "mask"),
+        required_inputs=("original",),
+        output_keys=("out", "json_out", "mask_out"),
+        png_only_outputs=("mask_out",),
+        recipe_path=recipe_path,
+    )
+    original_path, out_path = paths["original"], paths["out"]
+    original_bytes = original_path.read_bytes()
+    with Image.open(io.BytesIO(original_bytes)) as im:
+        check_image_format(im, "original")
+        orig_mode = im.mode
+        base = np.array(im)
+        metadata = {k: im.info[k] for k in ("icc_profile", "exif", "dpi") if k in im.info}
+        orientation = im.getexif().get(274)
+        if "exif" not in metadata and im.getexif():
+            metadata["exif"] = im.getexif().tobytes()
+
+    full_h, full_w = base.shape[:2]
+    roi = p.get("roi")
+    if roi is not None:
+        x0, y0, x1, y1 = roi
+        if not (0 <= x0 < x1 <= full_w and 0 <= y0 < y1 <= full_h):
+            raise ValueError(f"roi {roi} must be non-empty and within the {full_w} x {full_h} canvas")
+
+    sel_mask = build_blur_selection_mask(
+        (full_h, full_w),
+        roi=roi,
+        corner_radius=p["corner_radius"],
+        regions=p["regions"],
+        mask_path=paths.get("mask"),
+        invert_mask=p["invert_mask"],
+        feather=p["feather"],
+    )
+    full_out, final_mask = apply_gaussian_blur(
+        base,
+        sel_mask,
+        radius=p["radius"],
+        strength=p["strength"],
+        blend_space=p["blend_space"],
+        base_alpha_mode=p["base_alpha_mode"],
+    )
+    full_mask = mask_bytes(final_mask)
+    ys, xs = np.where(full_mask != 0)
+    if xs.size:
+        affected_bbox = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+    else:
+        affected_bbox = None
+
+    changed_mem = np.any(full_out != base, axis=-1)
+    outside_mem = int(np.count_nonzero(changed_mem & (full_mask == 0)))
+    if outside_mem:
+        raise ValueError("Lossless invariant violated in blur output")
+
+    suggest: list[str] = []
+    if affected_bbox is None:
+        suggest.append("No pixels were blurred. Check radius, strength, roi, regions, or mask/invert-mask.")
+
+    resolved_recipe = {k: p[k] for k in BLUR_DEFAULTS}
+    resolved_recipe.update(
+        original=str(original_path),
+        roi=roi,
+        regions=p["regions"],
+        mask=str(paths["mask"]) if "mask" in paths else None,
+    )
+    report: dict[str, Any] = {
+        "status": "ok",
+        "command": f"blur {mode}",
+        "orig_mode": orig_mode,
+        "canvas_size": [full_w, full_h],
+        "exif_orientation": orientation,
+        "has_icc_profile": bool(metadata.get("icc_profile")),
+        "metrics": {
+            "affected_bbox": affected_bbox,
+            "affected_coverage": round(float(np.mean(full_mask > 0)), 4),
+            "pixels_changed_outside_alpha": outside_mem,
+            "total_pixels_modified": int(np.count_nonzero(changed_mem)),
+        },
+        "suggest": suggest,
+        "recipe": resolved_recipe,
+        "json_out": str(paths["json_out"]),
+    }
+
+    input_paths = tuple(path for key, path in paths.items() if key not in ("out", "json_out", "mask_out"))
+    with output_transaction(input_paths) as prepare:
+        if mode == "preview":
+            sheet = build_blur_preview_sheet(
+                base,
+                full_out,
+                final_mask,
+                roi=roi,
+                regions=p["regions"],
+                preview_max_dim=p["preview_max_dim"],
+            )
+            sheet.save(prepare(out_path))
+            report["preview_path"] = str(out_path)
+        else:
+            hashes = {"original_sha256": hashlib.sha256(original_bytes).hexdigest()}
+            Image.fromarray(full_out).save(prepare(out_path), format="PNG", **metadata)
+            output_bytes = out_path.read_bytes()
+            hashes["output_sha256"] = hashlib.sha256(output_bytes).hexdigest()
+            with Image.open(io.BytesIO(output_bytes)) as saved:
+                if saved.format != "PNG" or saved.mode != orig_mode or saved.size != (full_w, full_h):
+                    raise ValueError("Lossless audit failed: PNG format, dimensions or channels changed")
+                disk_pixels = np.asarray(saved)
+            del output_bytes
+            changed = np.any(disk_pixels != base, axis=-1)
+            outside = int(np.count_nonzero(changed & (full_mask == 0)))
+            if outside or not np.array_equal(disk_pixels, full_out):
+                raise ValueError(f"Lossless disk audit failed: {outside} pixels changed outside effective mask")
+            report["metrics"].update(
+                full_pixels_changed_outside_alpha=outside,
+                total_pixels_modified=int(np.count_nonzero(changed)),
+            )
+            report.update(output_path=str(out_path), hashes=hashes)
+            if "mask_out" in paths:
+                Image.fromarray(full_mask).save(prepare(paths["mask_out"]), format="PNG")
+                report["mask_out"] = str(paths["mask_out"])
+        content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+        prepare(paths["json_out"]).write_text(content + "\n", encoding="utf-8", newline="\r\n")
+        if mode == "render":
+            for key, path in paths.items():
+                if key != "out" and out_path.samefile(path):
+                    raise ValueError(f"Audited PNG aliases {key}: {path}")
+            if sha256_file(out_path) != hashes["output_sha256"]:
+                raise ValueError("Audited PNG changed after writing sidecars")
+    return report
+
+
+TEXT_LAYER_DEFAULTS: dict[str, Any] = dict(
+    font=None,
+    font_size=48,
+    weight=None,
+    color="#FFFFFFFF",
+    opacity=1.0,
+    anchor="mm",
+    max_width=None,
+    align="center",
+    line_spacing=1.25,
+    letter_spacing=0.0,
+    direction="horizontal",
+    rotate=0.0,
+    stroke_width=0.0,
+    stroke_color="#000000FF",
+    shadow_offset=[0.0, 0.0],
+    shadow_blur=0.0,
+    shadow_color="#00000080",
+    glow_radius=0.0,
+    glow_color="#FFFFFFFF",
+    glow_strength=0.0,
+    box_color=None,
+    box_padding=[16, 12],
+    box_radius=8.0,
+    blend_mode="normal",
+)
+TEXT_TOP_DEFAULTS: dict[str, Any] = dict(
+    blend_space="srgb",
+    base_alpha_mode="source-over",
+    auto_fit=False,
+    auto_fit_padding=24,
+    preview_max_dim=960,
+)
+TEXT_ANCHORS = ("lt", "mt", "rt", "lm", "mm", "rm", "lb", "mb", "rb")
+TEXT_ALIGNS = ("left", "center", "right")
+TEXT_DIRECTIONS = ("horizontal", "vertical")
+TEXT_BLEND_MODES = ("normal", "multiply", "screen", "softlight")
+
+
+def parse_rgba_color(spec: str | list[int] | tuple[int, ...], name: str = "color") -> list[int]:
+    if isinstance(spec, (list, tuple)):
+        if len(spec) not in (3, 4):
+            raise ValueError(f"{name} must have 3 or 4 channels")
+        vals = [finite_number(v, name, integer=True) for v in spec]
+        if len(vals) == 3:
+            vals.append(255)
+        if not all(0 <= c <= 255 for c in vals):
+            raise ValueError(f"{name} channels must be within [0, 255]")
+        return vals
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"{name} must be a hex color (#RRGGBB[AA]) or R,G,B[,A]")
+    raw = spec.strip()
+    if raw.startswith("#"):
+        h = raw[1:]
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h) + "FF"
+        elif len(h) == 4:
+            h = "".join(c * 2 for c in h)
+        elif len(h) == 6:
+            h = h + "FF"
+        elif len(h) != 8:
+            raise ValueError(f"Invalid hex color for {name}: {spec!r}")
+        if not all(c in "0123456789abcdefABCDEF" for c in h):
+            raise ValueError(f"Invalid hex color for {name}: {spec!r}")
+        return [int(h[i : i + 2], 16) for i in (0, 2, 4, 6)]
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) not in (3, 4):
+        raise ValueError(f"Invalid color for {name}: {spec!r} (use #RRGGBB[AA] or R,G,B[,A])")
+    try:
+        vals = [int(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"{name} channels must be integers in [0, 255]: {spec!r}") from exc
+    if len(vals) == 3:
+        vals.append(255)
+    if not all(0 <= c <= 255 for c in vals):
+        raise ValueError(f"{name} channels must be within [0, 255]: {spec!r}")
+    return vals
+
+
+def _load_pillow_font(font_path: str, size_px: int, weight: int | None) -> tuple[ImageFont.FreeTypeFont, dict[str, Any]]:
+    font = ImageFont.truetype(font_path, size=size_px)
+    variation_info: dict[str, Any] = {"variable_axes_applied": None}
+    if weight is not None:
+        try:
+            axes = font.get_variation_axes()
+        except (OSError, ValueError, AttributeError):
+            axes = []
+        if axes:
+            axis_values: list[float] = []
+            applied: dict[str, float] = {}
+            found_wght = False
+            for axis in axes:
+                tag = axis.get("name", b"")
+                tag_str = tag.decode("ascii", errors="ignore").lower() if isinstance(tag, bytes) else str(tag).lower()
+                lo = float(axis.get("minimum", 0))
+                hi = float(axis.get("maximum", 1000))
+                default = float(axis.get("default", lo))
+                if tag_str in ("weight", "wght"):
+                    val = float(min(max(float(weight), lo), hi))
+                    found_wght = True
+                elif tag_str in ("optical size", "opsz"):
+                    val = float(min(max(float(size_px), lo), hi))
+                else:
+                    val = default
+                axis_values.append(val)
+                applied[tag_str] = round(val, 2)
+            if found_wght:
+                try:
+                    font.set_variation_by_axes(axis_values)
+                    variation_info["variable_axes_applied"] = applied
+                except (OSError, ValueError):
+                    pass
+    return font, variation_info
+
+
+def _measure_line_advance(line: str, font: ImageFont.FreeTypeFont, letter_spacing: float) -> float:
+    if not line:
+        return 0.0
+    if abs(letter_spacing) < 1e-6:
+        return float(font.getlength(line))
+    return float(sum(font.getlength(ch) for ch in line) + letter_spacing * max(0, len(line) - 1))
+
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF) or (0x3000 <= code <= 0x30FF) or (0xAC00 <= code <= 0xD7AF)
+
+
+def _tokenize_for_wrap(paragraph: str) -> list[str]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in paragraph:
+        if ch.isspace() or _is_cjk_char(ch):
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            tokens.append(ch)
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _wrap_horizontal_text(text: str, font: ImageFont.FreeTypeFont, max_width: float | None, letter_spacing: float) -> list[str]:
+    paragraphs = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if max_width is None:
+        return paragraphs
+    lines: list[str] = []
+    for para in paragraphs:
+        if not para:
+            lines.append("")
+            continue
+        cur = ""
+        for tok in _tokenize_for_wrap(para):
+            if not cur and tok.isspace():
+                continue
+            cand = cur + tok
+            if _measure_line_advance(cand, font, letter_spacing) <= max_width:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur.rstrip(" "))
+                    cur = ""
+                if tok.isspace():
+                    continue
+                if _measure_line_advance(tok, font, letter_spacing) <= max_width:
+                    cur = tok
+                else:
+                    # Break an overlong token character by character.
+                    for ch in tok:
+                        if cur and _measure_line_advance(cur + ch, font, letter_spacing) > max_width:
+                            lines.append(cur)
+                            cur = ch
+                        else:
+                            cur += ch
+        if cur or not lines:
+            lines.append(cur.rstrip(" "))
+    return lines
+
+
+def _validate_text_layer(raw: Any, index: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"text layer[{index}] must be a JSON object")
+    allowed = TEXT_LAYER_DEFAULTS.keys() | {"text", "text_file", "pos", "pos_frac"}
+    unknown = raw.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown text layer[{index}] option(s): {', '.join(sorted(unknown))}")
+    layer = TEXT_LAYER_DEFAULTS | raw
+    if layer.get("font") is not None and not isinstance(layer["font"], (str, Path)):
+        raise ValueError(f"text layer[{index}].font must be a string path, open-source ID, or family name")
+    text_val = layer.get("text")
+    text_file = layer.get("text_file")
+    resolved_text_file: Path | None = None
+    if text_file is not None:
+        if not isinstance(text_file, (str, Path)) or not str(text_file).strip():
+            raise ValueError(f"text layer[{index}].text_file must be a path")
+        tf_path = Path(text_file).expanduser().resolve()
+        if not tf_path.is_file():
+            raise ValueError(f"text_file not found: {tf_path}")
+        resolved_text_file = tf_path
+        text_val = tf_path.read_text(encoding="utf-8")
+    if not isinstance(text_val, str) or not text_val:
+        raise ValueError(f"text layer[{index}] requires non-empty 'text' or 'text_file'")
+    layer["text"] = text_val
+    layer.pop("text_file", None)
+    layer["_text_file_path"] = resolved_text_file
+
+    layer["font_size"] = finite_number(layer["font_size"], "font_size", integer=True)
+    if not 4 <= layer["font_size"] <= 2048:
+        raise ValueError("font_size must be within [4, 2048]")
+    layer["weight"] = install_fonts.parse_weight(layer.get("weight"))
+    layer["opacity"] = finite_number(layer["opacity"], "opacity")
+    if not 0.0 <= layer["opacity"] <= 1.0:
+        raise ValueError("opacity must be within [0, 1]")
+    if layer["anchor"] not in TEXT_ANCHORS:
+        raise ValueError(f"anchor must be one of {TEXT_ANCHORS}")
+    if layer["align"] not in TEXT_ALIGNS:
+        raise ValueError(f"align must be one of {TEXT_ALIGNS}")
+    if layer["direction"] not in TEXT_DIRECTIONS:
+        raise ValueError(f"direction must be one of {TEXT_DIRECTIONS}")
+    if layer["blend_mode"] not in TEXT_BLEND_MODES:
+        raise ValueError(f"blend_mode must be one of {TEXT_BLEND_MODES}")
+    if layer.get("max_width") is not None:
+        layer["max_width"] = finite_number(layer["max_width"], "max_width")
+        if layer["max_width"] <= 0:
+            raise ValueError("max_width must be positive")
+    layer["line_spacing"] = finite_number(layer["line_spacing"], "line_spacing")
+    if not 0.5 <= layer["line_spacing"] <= 5.0:
+        raise ValueError("line_spacing must be within [0.5, 5.0]")
+    layer["letter_spacing"] = finite_number(layer["letter_spacing"], "letter_spacing")
+    if not -128.0 <= layer["letter_spacing"] <= 512.0:
+        raise ValueError("letter_spacing must be within [-128, 512]")
+    layer["rotate"] = finite_number(layer["rotate"], "rotate")
+    if not -360.0 <= layer["rotate"] <= 360.0:
+        raise ValueError("rotate must be within [-360, 360]")
+    layer["stroke_width"] = finite_number(layer["stroke_width"], "stroke_width")
+    if not 0.0 <= layer["stroke_width"] <= 128.0:
+        raise ValueError("stroke_width must be within [0, 128]")
+    layer["shadow_offset"] = vector(layer["shadow_offset"], "shadow_offset", 2)
+    if any(abs(v) > 512.0 for v in layer["shadow_offset"]):
+        raise ValueError("shadow_offset components must be within [-512, 512]")
+    layer["shadow_blur"] = finite_number(layer["shadow_blur"], "shadow_blur")
+    if not 0.0 <= layer["shadow_blur"] <= 256.0:
+        raise ValueError("shadow_blur must be within [0, 256]")
+    layer["glow_radius"] = finite_number(layer["glow_radius"], "glow_radius")
+    if not 0.0 <= layer["glow_radius"] <= 256.0:
+        raise ValueError("glow_radius must be within [0, 256]")
+    layer["glow_strength"] = finite_number(layer["glow_strength"], "glow_strength")
+    if not 0.0 <= layer["glow_strength"] <= 5.0:
+        raise ValueError("glow_strength must be within [0, 5]")
+    layer["box_radius"] = finite_number(layer["box_radius"], "box_radius")
+    if not 0.0 <= layer["box_radius"] <= 512.0:
+        raise ValueError("box_radius must be within [0, 512]")
+
+    pad_raw = layer["box_padding"]
+    if isinstance(pad_raw, (int, float)) and not isinstance(pad_raw, bool):
+        pv = finite_number(pad_raw, "box_padding", integer=True)
+        layer["box_padding"] = [pv, pv]
+    else:
+        layer["box_padding"] = vector(pad_raw, "box_padding", 2, integer=True)
+    if any(v < 0 or v > 512 for v in layer["box_padding"]):
+        raise ValueError("box_padding values must be within [0, 512]")
+
+    layer["color"] = parse_rgba_color(layer["color"], "color")
+    layer["stroke_color"] = parse_rgba_color(layer["stroke_color"], "stroke_color")
+    layer["shadow_color"] = parse_rgba_color(layer["shadow_color"], "shadow_color")
+    layer["glow_color"] = parse_rgba_color(layer["glow_color"], "glow_color")
+    if layer.get("box_color") is not None:
+        layer["box_color"] = parse_rgba_color(layer["box_color"], "box_color")
+
+    if layer.get("pos") is not None:
+        layer["pos"] = vector(layer["pos"], "pos", 2)
+    if layer.get("pos_frac") is not None:
+        layer["pos_frac"] = vector(layer["pos_frac"], "pos_frac", 2)
+    return layer
+
+
+def validate_text_options(options: dict[str, Any]) -> dict[str, Any]:
+    top_allowed = (
+        TEXT_TOP_DEFAULTS.keys()
+        | TEXT_LAYER_DEFAULTS.keys()
+        | {"original", "out", "json_out", "mask_out", "canvas_size", "font_dir", "layers", "text", "text_file", "pos", "pos_frac"}
+    )
+    unknown = options.keys() - top_allowed
+    if unknown:
+        raise ValueError(f"Unknown text recipe option(s): {', '.join(sorted(unknown))}")
+    p = TEXT_TOP_DEFAULTS | options
+    for name, default in TEXT_TOP_DEFAULTS.items():
+        if isinstance(default, bool):
+            if not isinstance(p[name], bool):
+                raise ValueError(f"{name} must be a boolean")
+        elif isinstance(default, (int, float)):
+            p[name] = finite_number(p[name], name, integer=isinstance(default, int))
+    if p.get("font_dir") is not None and not isinstance(p["font_dir"], (str, Path)):
+        raise ValueError("font_dir must be a path")
+    if p["blend_space"] not in ("srgb", "linear"):
+        raise ValueError("blend_space must be 'srgb' or 'linear'")
+    if p["base_alpha_mode"] not in ("source-over", "preserve"):
+        raise ValueError("base_alpha_mode must be 'source-over' or 'preserve'")
+    if not 0 <= p["auto_fit_padding"] <= 512:
+        raise ValueError("auto_fit_padding must be within [0, 512]")
+    if not 64 <= p["preview_max_dim"] <= 4096:
+        raise ValueError("preview_max_dim must be within [64, 4096]")
+    if p.get("canvas_size") is not None:
+        cw, ch = vector(p["canvas_size"], "canvas_size", 2, integer=True)
+        if cw <= 0 or ch <= 0 or cw > 16384 or ch > 16384:
+            raise ValueError("canvas_size dimensions must be within [1, 16384]")
+        p["canvas_size"] = [cw, ch]
+
+    has_original = p.get("original") is not None and str(p["original"]).strip() != ""
+    if p.get("original") is not None and not isinstance(p["original"], (str, Path)):
+        raise ValueError("original must be a path")
+    if has_original and (p.get("canvas_size") is not None or p["auto_fit"]):
+        raise ValueError("Cannot combine --original with --canvas-size or --auto-fit")
+    if p.get("canvas_size") is not None and p["auto_fit"]:
+        raise ValueError("Cannot combine --auto-fit with --canvas-size")
+    if not has_original and p.get("canvas_size") is None and not p["auto_fit"]:
+        raise ValueError("Provide --original <image>, --canvas-size W H, or --auto-fit")
+    if not has_original and p["base_alpha_mode"] == "preserve":
+        raise ValueError("--base-alpha-mode preserve cannot be used on a transparent synthesized canvas (output would remain invisible)")
+
+    raw_layers = p.get("layers")
+    if raw_layers is not None:
+        if not isinstance(raw_layers, list) or not raw_layers:
+            raise ValueError("layers must be a non-empty list of text layer objects")
+        layers = [_validate_text_layer(item, idx) for idx, item in enumerate(raw_layers)]
+    else:
+        single_keys = TEXT_LAYER_DEFAULTS.keys() | {"text", "text_file", "pos", "pos_frac"}
+        single = {k: p[k] for k in single_keys if k in p and p[k] is not None}
+        layers = [_validate_text_layer(single, 0)]
+    if p["auto_fit"]:
+        for idx, lyr in enumerate(layers):
+            if lyr.get("pos_frac") is not None:
+                raise ValueError(f"text layer[{idx}]: --pos-frac cannot be combined with --auto-fit; use --pos or --canvas-size")
+    p["layers"] = layers
+    return p
+
+
+def _rotate_rgba_sprite(rgba_u8: np.ndarray, angle_deg: float) -> np.ndarray:
+    if abs(angle_deg) < 1e-6:
+        return rgba_u8
+    # Pillow's bicubic RGBA rotation already converts internally to premultiplied RGBa;
+    # pass straight RGBA once to avoid double-premultiplication color corruption.
+    rot = Image.fromarray(rgba_u8, mode="RGBA").rotate(-angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
+    return np.asarray(rot, dtype=np.uint8)
+
+
+def _rasterize_text_layer(layer: dict[str, Any], font_dir: str | Path | None) -> tuple[np.ndarray, dict[str, Any]]:
+    resolved = install_fonts.resolve_font_spec(
+        layer.get("font"),
+        weight=layer.get("weight"),
+        text=layer["text"],
+        font_dir=font_dir,
+    )
+    font, var_info = _load_pillow_font(resolved["path"], layer["font_size"], layer.get("weight"))
+    resolved = {**resolved, **var_info}
+
+    ascent, descent = font.getmetrics()
+    base_line_h = max(1, ascent + descent)
+    line_step = max(1.0, base_line_h * layer["line_spacing"])
+    stroke_w = int(round(layer["stroke_width"]))
+    letter_sp = layer["letter_spacing"]
+    direction = layer["direction"]
+
+    # Build exact draw placements in virtual coordinates first, then measure true glyph ink bounds.
+    draw_items: list[tuple[str, float, float]] = []
+    if direction == "horizontal":
+        lines = _wrap_horizontal_text(layer["text"], font, layer.get("max_width"), letter_sp)
+        line_widths = [_measure_line_advance(ln, font, letter_sp) for ln in lines]
+        block_w = max(line_widths, default=0.0)
+        for idx, (ln, lw) in enumerate(zip(lines, line_widths)):
+            if not ln:
+                continue
+            y_pos = idx * line_step
+            if layer["align"] == "center":
+                x_start = (block_w - lw) * 0.5
+            elif layer["align"] == "right":
+                x_start = block_w - lw
+            else:
+                x_start = 0.0
+            if abs(letter_sp) < 1e-6:
+                draw_items.append((ln, x_start, y_pos))
+            else:
+                cx = x_start
+                for ch in ln:
+                    draw_items.append((ch, cx, y_pos))
+                    cx += float(font.getlength(ch)) + letter_sp
+    else:
+        raw_cols = layer["text"].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        lines = raw_cols
+        col_w = max(1.0, float(layer["font_size"]) * layer["line_spacing"])
+        char_h = max(1.0, float(layer["font_size"]) * 1.08 + letter_sp)
+        num_cols = len(lines)
+        for col_idx, col_text in enumerate(lines):
+            # Traditional right-to-left column order for vertical typography.
+            col_x = (num_cols - 1 - col_idx) * col_w
+            for row_idx, ch in enumerate(col_text):
+                if ch == " ":
+                    continue
+                ch_w = float(font.getlength(ch))
+                cx = col_x + (col_w - ch_w) * 0.5
+                cy = row_idx * char_h
+                draw_items.append((ch, cx, cy))
+
+    ink_min_x = math.inf
+    ink_min_y = math.inf
+    ink_max_x = -math.inf
+    ink_max_y = -math.inf
+    for txt, px, py in draw_items:
+        bb = font.getbbox(txt, stroke_width=stroke_w)
+        if bb is None:
+            continue
+        bx0, by0, bx1, by1 = bb
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+        ink_min_x = min(ink_min_x, px + bx0)
+        ink_min_y = min(ink_min_y, py + by0)
+        ink_max_x = max(ink_max_x, px + bx1)
+        ink_max_y = max(ink_max_y, py + by1)
+    if not math.isfinite(ink_min_x):
+        raise ValueError("Rendered text produced zero visible pixels; check font, color alpha, or text content")
+
+    has_visible_box = layer.get("box_color") is not None and layer["box_color"][3] > 0
+    box_pad_x, box_pad_y = layer["box_padding"] if has_visible_box else (0, 0)
+    sh_dx, sh_dy = layer["shadow_offset"]
+    effect_pad = int(math.ceil(max(
+        layer["glow_radius"] * 3.0,
+        layer["shadow_blur"] * 3.0 + max(abs(sh_dx), abs(sh_dy)),
+        stroke_w + 4,
+    ))) + 6
+    ox = effect_pad + box_pad_x - ink_min_x
+    oy = effect_pad + box_pad_y - ink_min_y
+    buf_w = int(math.ceil(ink_max_x - ink_min_x)) + 2 * (effect_pad + box_pad_x) + 4
+    buf_h = int(math.ceil(ink_max_y - ink_min_y)) + 2 * (effect_pad + box_pad_y) + 4
+    if buf_w > 16384 or buf_h > 16384:
+        raise ValueError(f"Text layer dimensions ({buf_w}x{buf_h}) exceed maximum supported 16384x16384 buffer")
+
+    # Rasterize stroke and fill masks separately via ImageChops.lighter so negative letter-spacing
+    # never lets one glyph's stroke carve into an adjacent glyph's fill, and translucent fills
+    # never punch holes in opaque strokes.
+    fill_rgba = np.asarray(layer["color"], dtype=np.float32) / 255.0
+    stroke_rgba = np.asarray(layer["stroke_color"], dtype=np.float32) / 255.0
+
+    def _rasterize_mask(with_stroke: bool) -> np.ndarray:
+        accum = Image.new("L", (buf_w, buf_h), 0)
+        if len(draw_items) == 1:
+            txt, px, py = draw_items[0]
+            ImageDraw.Draw(accum).text(
+                (ox + px, oy + py),
+                txt,
+                font=font,
+                fill=255,
+                stroke_width=stroke_w if with_stroke else 0,
+                stroke_fill=255 if with_stroke else None,
+            )
+        else:
+            for txt, px, py in draw_items:
+                glyph_im = Image.new("L", (buf_w, buf_h), 0)
+                ImageDraw.Draw(glyph_im).text(
+                    (ox + px, oy + py),
+                    txt,
+                    font=font,
+                    fill=255,
+                    stroke_width=stroke_w if with_stroke else 0,
+                    stroke_fill=255 if with_stroke else None,
+                )
+                accum = ImageChops.lighter(accum, glyph_im)
+        return np.asarray(accum, dtype=np.float32) / 255.0
+
+    fill_cov = _rasterize_mask(with_stroke=False) * fill_rgba[3]
+    stroke_cov = _rasterize_mask(with_stroke=True) * stroke_rgba[3] if (stroke_w > 0 and stroke_rgba[3] > 0.0) else None
+    text_a = fill_cov if stroke_cov is None else np.clip(fill_cov + stroke_cov * (1.0 - fill_cov), 0.0, 1.0)
+
+    ys_t, xs_t = np.where(text_a > 0.0)
+    if not xs_t.size:
+        raise ValueError("Rendered text produced zero visible pixels; check font, color alpha, or text content")
+    tx0, ty0, tx1, ty1 = int(xs_t.min()), int(ys_t.min()), int(xs_t.max()) + 1, int(ys_t.max()) + 1
+
+    # Composite stack in premultiplied RGBA: [shadow] -> [box] -> [glow] -> [stroke] -> [fill].
+    stack_pre = np.zeros((buf_h, buf_w, 4), dtype=np.float32)
+
+    def _over_premul(dst_pre: np.ndarray, src_rgb: np.ndarray, src_a: np.ndarray) -> np.ndarray:
+        a = np.clip(src_a, 0.0, 1.0)[..., None]
+        src_p = np.concatenate([src_rgb * a, a], axis=-1)
+        return src_p + dst_pre * (1.0 - a)
+
+    box_alpha = None
+    box_eff_alpha = None
+    if has_visible_box:
+        bx0 = max(0, tx0 - box_pad_x)
+        by0 = max(0, ty0 - box_pad_y)
+        bx1 = min(buf_w, tx1 + box_pad_x)
+        by1 = min(buf_h, ty1 + box_pad_y)
+        bw, bh = bx1 - bx0, by1 - by0
+        ss = 4 if bw * bh <= 1_000_000 else 2
+        b_im = Image.new("L", (bw * ss, bh * ss), 0)
+        bd = ImageDraw.Draw(b_im)
+        cr = min(layer["box_radius"], 0.5 * min(bw, bh)) * ss
+        bd.rounded_rectangle([0, 0, bw * ss - 1, bh * ss - 1], radius=cr, fill=255)
+        b_small = np.asarray(b_im.resize((bw, bh), Image.Resampling.BOX), dtype=np.float32) / 255.0
+        box_alpha = np.zeros((buf_h, buf_w), dtype=np.float32)
+        box_alpha[by0:by1, bx0:bx1] = b_small
+        bc = np.asarray(layer["box_color"], dtype=np.float32) / 255.0
+        box_eff_alpha = box_alpha * bc[3]
+
+    # Shadow (cast by visible box + text union if box is visible, else by text).
+    sh_c = np.asarray(layer["shadow_color"], dtype=np.float32) / 255.0
+    if sh_c[3] > 0.0 and (layer["shadow_blur"] > 0.0 or abs(sh_dx) > 1e-6 or abs(sh_dy) > 1e-6):
+        caster = np.maximum(text_a, box_eff_alpha) if box_eff_alpha is not None else text_a
+        ix, iy = int(round(sh_dx)), int(round(sh_dy))
+        shifted = np.zeros_like(caster)
+        sx0, sy0 = max(0, -ix), max(0, -iy)
+        dx0, dy0 = max(0, ix), max(0, iy)
+        w_ov = min(buf_w - sx0, buf_w - dx0)
+        h_ov = min(buf_h - sy0, buf_h - dy0)
+        if w_ov > 0 and h_ov > 0:
+            shifted[dy0 : dy0 + h_ov, dx0 : dx0 + w_ov] = caster[sy0 : sy0 + h_ov, sx0 : sx0 + w_ov]
+        if layer["shadow_blur"] > 0.0:
+            shifted = blur_working_pixels(shifted, layer["shadow_blur"])
+        sh_a = np.clip(shifted * sh_c[3], 0.0, 1.0)
+        sh_rgb = np.broadcast_to(sh_c[:3], (buf_h, buf_w, 3))
+        stack_pre = _over_premul(stack_pre, sh_rgb, sh_a)
+
+    if box_eff_alpha is not None:
+        bc = np.asarray(layer["box_color"], dtype=np.float32) / 255.0
+        b_rgb = np.broadcast_to(bc[:3], (buf_h, buf_w, 3))
+        stack_pre = _over_premul(stack_pre, b_rgb, box_eff_alpha)
+
+    if layer["glow_radius"] > 0.0 and layer["glow_strength"] > 0.0:
+        gc = np.asarray(layer["glow_color"], dtype=np.float32) / 255.0
+        g_a = blur_working_pixels(text_a, layer["glow_radius"])
+        g_a = np.clip(g_a * layer["glow_strength"] * gc[3], 0.0, 1.0)
+        g_rgb = np.broadcast_to(gc[:3], (buf_h, buf_w, 3))
+        stack_pre = _over_premul(stack_pre, g_rgb, g_a)
+
+    if stroke_cov is not None:
+        s_rgb = np.broadcast_to(stroke_rgba[:3], (buf_h, buf_w, 3))
+        stack_pre = _over_premul(stack_pre, s_rgb, stroke_cov)
+    if fill_rgba[3] > 0.0:
+        f_rgb = np.broadcast_to(fill_rgba[:3], (buf_h, buf_w, 3))
+        stack_pre = _over_premul(stack_pre, f_rgb, fill_cov)
+
+    sa = stack_pre[..., 3]
+    out_rgb = np.divide(stack_pre[..., :3], sa[..., None], out=np.zeros_like(stack_pre[..., :3]), where=sa[..., None] > 1e-6)
+    sprite_u8 = np.concatenate([
+        np.rint(np.clip(out_rgb, 0.0, 1.0) * 255.0).astype(np.uint8),
+        np.rint(np.clip(sa, 0.0, 1.0) * 255.0).astype(np.uint8)[..., None],
+    ], axis=-1)
+
+    # Crop tightly to non-zero pixels before optional rotation.
+    ys_s, xs_s = np.where(sprite_u8[..., 3] > 0)
+    sprite_u8 = sprite_u8[int(ys_s.min()) : int(ys_s.max()) + 1, int(xs_s.min()) : int(xs_s.max()) + 1]
+    if abs(layer["rotate"]) >= 1e-6:
+        sprite_u8 = _rotate_rgba_sprite(sprite_u8, layer["rotate"])
+        ys_r, xs_r = np.where(sprite_u8[..., 3] > 0)
+        if xs_r.size:
+            sprite_u8 = sprite_u8[int(ys_r.min()) : int(ys_r.max()) + 1, int(xs_r.min()) : int(xs_r.max()) + 1]
+
+    meta = {
+        "resolved_font": resolved,
+        "lines": lines,
+        "line_count": len(lines),
+        "sprite_wh": [int(sprite_u8.shape[1]), int(sprite_u8.shape[0])],
+    }
+    return sprite_u8, meta
+
+
+def _anchor_top_left(anchor: str, ax: float, ay: float, sw: int, sh: int) -> tuple[int, int]:
+    h_key, v_key = anchor[0], anchor[1]
+    if h_key == "l":
+        x0 = ax
+    elif h_key == "r":
+        x0 = ax - sw
+    else:
+        x0 = ax - sw * 0.5
+    if v_key == "t":
+        y0 = ay
+    elif v_key == "b":
+        y0 = ay - sh
+    else:
+        y0 = ay - sh * 0.5
+    return int(round(x0)), int(round(y0))
+
+
+def _blend_rgba_sprite_onto_canvas(
+    canvas_u8: np.ndarray,
+    sprite_u8: np.ndarray,
+    x0: int,
+    y0: int,
+    *,
+    opacity: float,
+    blend_mode: str,
+    blend_space: str,
+    base_alpha_mode: str,
+) -> tuple[np.ndarray, np.ndarray, list[int] | None]:
+    ch, cw = canvas_u8.shape[:2]
+    sh, sw = sprite_u8.shape[:2]
+    dx0, dy0 = max(0, x0), max(0, y0)
+    dx1, dy1 = min(cw, x0 + sw), min(ch, y0 + sh)
+    layer_mask = np.zeros((ch, cw), dtype=np.float32)
+    if dx1 <= dx0 or dy1 <= dy0 or opacity <= 0.0:
+        return canvas_u8.copy(), layer_mask, None
+
+    sx0, sy0 = dx0 - x0, dy0 - y0
+    sx1, sy1 = sx0 + (dx1 - dx0), sy0 + (dy1 - dy0)
+    sub_base = canvas_u8[dy0:dy1, dx0:dx1]
+    sub_spr = sprite_u8[sy0:sy1, sx0:sx1]
+
+    cov = np.clip((sub_spr[..., 3].astype(np.float32) / 255.0) * opacity, 0.0, 1.0)
+    if not np.any(cov > 0.0):
+        return canvas_u8.copy(), layer_mask, None
+
+    base_rgb = sub_base[..., :3].astype(np.float32) / 255.0
+    spr_rgb = sub_spr[..., :3].astype(np.float32) / 255.0
+    if blend_space == "linear":
+        base_rgb = srgb_to_linear(base_rgb)
+        spr_rgb = srgb_to_linear(spr_rgb)
+
+    if blend_mode == "multiply":
+        blended = base_rgb * spr_rgb
+    elif blend_mode == "screen":
+        blended = 1.0 - (1.0 - base_rgb) * (1.0 - spr_rgb)
+    elif blend_mode == "softlight":
+        d = np.where(base_rgb <= 0.25, ((16.0 * base_rgb - 12.0) * base_rgb + 4.0) * base_rgb, np.sqrt(base_rgb))
+        blended = np.where(
+            spr_rgb <= 0.5,
+            base_rgb - (1.0 - 2.0 * spr_rgb) * base_rgb * (1.0 - base_rgb),
+            base_rgb + (2.0 * spr_rgb - 1.0) * (d - base_rgb),
+        )
+    else:
+        blended = spr_rgb
+
+    rgba_over = (sub_base.shape[2] == 4) and (base_alpha_mode == "source-over")
+    a = cov[..., None]
+    if rgba_over:
+        dest_a = (sub_base[..., 3].astype(np.float32) / 255.0)[..., None]
+        next_a = a + dest_a * (1.0 - a)
+        premul = a * ((1.0 - dest_a) * spr_rgb + dest_a * blended) + (1.0 - a) * dest_a * base_rgb
+        out_rgb = np.divide(premul, next_a, out=np.zeros_like(base_rgb), where=next_a > 0.0)
+    else:
+        out_rgb = (1.0 - a) * base_rgb + a * blended
+        next_a = None
+
+    srgb = linear_to_srgb(out_rgb) if blend_space == "linear" else np.clip(out_rgb, 0.0, 1.0)
+    sub_out = sub_base.copy()
+    sub_out[..., :3] = np.rint(srgb * 255.0).astype(np.uint8)
+    if rgba_over and next_a is not None:
+        sub_out[..., 3:4] = np.rint(np.clip(next_a, 0.0, 1.0) * 255.0).astype(np.uint8)
+    sub_out[cov == 0.0] = sub_base[cov == 0.0]
+
+    out = canvas_u8.copy()
+    out[dy0:dy1, dx0:dx1] = sub_out
+    layer_mask[dy0:dy1, dx0:dx1] = cov
+    ys_m, xs_m = np.where(cov > 0.0)
+    bbox = [int(dx0 + xs_m.min()), int(dy0 + ys_m.min()), int(dx0 + xs_m.max()) + 1, int(dy0 + ys_m.max()) + 1]
+    return out, layer_mask, bbox
+
+
+def build_text_preview_sheet(
+    comp_u8: np.ndarray,
+    layer_reports: list[dict[str, Any]],
+    *,
+    preview_max_dim: int = 960,
+) -> Image.Image:
+    full_h, full_w = comp_u8.shape[:2]
+    scale = min(1.0, float(preview_max_dim) / float(max(full_w, full_h)))
+    pw = max(1, int(round(full_w * scale)))
+    ph = max(1, int(round(full_h * scale)))
+    resample = Image.Resampling.LANCZOS if scale < 1.0 else Image.Resampling.NEAREST
+
+    comp_rgb = _rgba_on_checkerboard(comp_u8)
+    clean_im = Image.fromarray(comp_rgb).resize((pw, ph), resample)
+    guide_im = clean_im.copy()
+    dg = ImageDraw.Draw(guide_im)
+    _draw_canvas_rulers(dg, full_w, full_h, scale)
+
+    # Safe margin frame (5% inset).
+    mx, my = int(round(pw * 0.05)), int(round(ph * 0.05))
+    if pw > 40 and ph > 40:
+        dg.rectangle([mx, my, pw - mx, ph - my], outline=(110, 170, 255), width=1)
+
+    for idx, lr in enumerate(layer_reports):
+        bbox = lr.get("text_bbox")
+        if bbox is not None:
+            bx0, by0, bx1, by1 = bbox
+            color = (255, 70, 70) if lr.get("clipped") else (0, 240, 255)
+            dg.rectangle([bx0 * scale, by0 * scale, bx1 * scale, by1 * scale], outline=color, width=2)
+            dg.text((max(2, bx0 * scale + 2), max(2, by0 * scale - 14)), f"T{idx}", fill=color)
+        ax, ay = lr["anchor_xy"]
+        apx, apy = ax * scale, ay * scale
+        dg.line([(apx - 8, apy), (apx + 8, apy)], fill=(255, 50, 160), width=2)
+        dg.line([(apx, apy - 8), (apx, apy + 8)], fill=(255, 50, 160), width=2)
+
+    pad, header = 8, 24
+    canvas = Image.new("RGB", (pw * 2 + pad * 3, ph + header + pad * 2), (24, 24, 28))
+    cd = ImageDraw.Draw(canvas)
+    cd.text((pad + 4, pad + 4), "1. Rulers, Anchor & Text BBox", fill=(235, 235, 240))
+    canvas.paste(guide_im, (pad, pad + header))
+    cd.text((pad * 2 + pw + 4, pad + 4), "2. Clean Typography Preview", fill=(235, 235, 240))
+    canvas.paste(clean_im, (pad * 2 + pw, pad + header))
+    return canvas
+
+
+def run_text(
+    params: dict[str, Any],
+    mode: str,
+    *,
+    recipe_path: Path | None = None,
+    spec_path: Path | None = None,
+) -> dict[str, Any]:
+    p = validate_text_options(params)
+    has_original = p.get("original") is not None and str(p["original"]).strip() != ""
+    font_dir = p.get("font_dir")
+
+    # Collect all text_file and spec inputs before touching the filesystem, then resolve fonts
+    # and include every resolved font file in path-collision and transaction protection.
+    extra_inputs: list[tuple[str, Path]] = []
+    if spec_path is not None:
+        extra_inputs.append(("spec", Path(spec_path).resolve()))
+    for idx, layer in enumerate(p["layers"]):
+        tf = layer.get("_text_file_path")
+        if tf is not None:
+            extra_inputs.append((f"layer[{idx}].text_file", tf))
+
+    # Validate output paths upfront (before expensive rasterization), then re-check with resolved fonts.
+    _resolve_module_paths(
+        p,
+        mode,
+        input_keys=("original",),
+        required_inputs=("original",) if has_original else (),
+        output_keys=("out", "json_out", "mask_out"),
+        png_only_outputs=("mask_out",),
+        recipe_path=recipe_path,
+        extra_input_paths=extra_inputs,
+    )
+
+    sprites: list[tuple[np.ndarray, dict[str, Any]]] = []
+    for idx, layer in enumerate(p["layers"]):
+        spr, smeta = _rasterize_text_layer(layer, font_dir)
+        sprites.append((spr, smeta))
+        extra_inputs.append((f"layer[{idx}].font", Path(smeta["resolved_font"]["path"]).resolve()))
+
+    paths = _resolve_module_paths(
+        p,
+        mode,
+        input_keys=("original",),
+        required_inputs=("original",) if has_original else (),
+        output_keys=("out", "json_out", "mask_out"),
+        png_only_outputs=("mask_out",),
+        recipe_path=recipe_path,
+        extra_input_paths=extra_inputs,
+    )
+    out_path = paths["out"]
+
+    original_bytes: bytes | None = None
+    metadata: dict[str, Any] = {}
+    orientation = None
+    auto_fit_placements: list[tuple[float, float, int, int]] | None = None
+    if has_original:
+        original_path = paths["original"]
+        original_bytes = original_path.read_bytes()
+        with Image.open(io.BytesIO(original_bytes)) as im:
+            check_image_format(im, "original")
+            orig_mode = im.mode
+            base = np.array(im)
+            metadata = {k: im.info[k] for k in ("icc_profile", "exif", "dpi") if k in im.info}
+            orientation = im.getexif().get(274)
+            if "exif" not in metadata and im.getexif():
+                metadata["exif"] = im.getexif().tobytes()
+        full_h, full_w = base.shape[:2]
+    elif p["auto_fit"]:
+        pad_af = p["auto_fit_padding"]
+        raw_boxes: list[tuple[float, float, int, int, int, int]] = []
+        for layer, (spr, _) in zip(p["layers"], sprites):
+            sh, sw = spr.shape[:2]
+            raw_ax, raw_ay = (float(layer["pos"][0]), float(layer["pos"][1])) if layer.get("pos") is not None else (0.0, 0.0)
+            rx0, ry0 = _anchor_top_left(layer["anchor"], raw_ax, raw_ay, sw, sh)
+            raw_boxes.append((raw_ax, raw_ay, rx0, ry0, rx0 + sw, ry0 + sh))
+        min_x = min(b[2] for b in raw_boxes)
+        min_y = min(b[3] for b in raw_boxes)
+        max_x = max(b[4] for b in raw_boxes)
+        max_y = max(b[5] for b in raw_boxes)
+        full_w = (max_x - min_x) + 2 * pad_af
+        full_h = (max_y - min_y) + 2 * pad_af
+        if full_w <= 0 or full_h <= 0 or full_w > 16384 or full_h > 16384:
+            raise ValueError(f"Auto-fit canvas dimensions ({full_w}x{full_h}) exceed maximum supported 16384x16384")
+        shift_x = pad_af - min_x
+        shift_y = pad_af - min_y
+        auto_fit_placements = [
+            (raw_ax + shift_x, raw_ay + shift_y, rx0 + shift_x, ry0 + shift_y)
+            for raw_ax, raw_ay, rx0, ry0, _, _ in raw_boxes
+        ]
+        orig_mode = "RGBA"
+        base = np.zeros((full_h, full_w, 4), dtype=np.uint8)
+    else:
+        full_w, full_h = p["canvas_size"]
+        orig_mode = "RGBA"
+        base = np.zeros((full_h, full_w, 4), dtype=np.uint8)
+
+    comp = base.copy()
+    final_mask = np.zeros((full_h, full_w), dtype=np.float32)
+    layer_reports: list[dict[str, Any]] = []
+    resolved_layers: list[dict[str, Any]] = []
+    suggest: list[str] = []
+
+    for idx, (layer, (sprite_u8, smeta)) in enumerate(zip(p["layers"], sprites)):
+        sh, sw = sprite_u8.shape[:2]
+        if auto_fit_placements is not None:
+            ax, ay, x0, y0 = auto_fit_placements[idx]
+        else:
+            if layer.get("pos") is not None:
+                ax, ay = float(layer["pos"][0]), float(layer["pos"][1])
+            elif layer.get("pos_frac") is not None:
+                ax, ay = float(layer["pos_frac"][0]) * full_w, float(layer["pos_frac"][1]) * full_h
+            else:
+                ax, ay = full_w * 0.5, full_h * 0.5
+            x0, y0 = _anchor_top_left(layer["anchor"], ax, ay, sw, sh)
+        clipped = (x0 < 0) or (y0 < 0) or (x0 + sw > full_w) or (y0 + sh > full_h)
+
+        comp, lmask, bbox = _blend_rgba_sprite_onto_canvas(
+            comp,
+            sprite_u8,
+            x0,
+            y0,
+            opacity=layer["opacity"],
+            blend_mode=layer["blend_mode"],
+            blend_space=p["blend_space"],
+            base_alpha_mode=p["base_alpha_mode"],
+        )
+        validate_mask(lmask)
+        final_mask += (1.0 - final_mask) * lmask
+        validate_mask(final_mask)
+
+        if clipped:
+            suggest.append(
+                f"Layer {idx} extends outside the {full_w}x{full_h} canvas "
+                f"(placed [{x0},{y0},{x0+sw},{y0+sh}]). Reduce font_size, adjust pos/anchor, or set max_width."
+            )
+        if install_fonts.has_cjk_chars(layer["text"]) and not smeta["resolved_font"].get("cjk_capable", True):
+            suggest.append(
+                f"Layer {idx} contains CJK characters but resolved font '{smeta['resolved_font']['family']}' "
+                "may lack full CJK glyph coverage. Run 'image-compose fonts check --lang zh'."
+            )
+
+        layer_reports.append({
+            "index": idx,
+            "anchor": layer["anchor"],
+            "anchor_xy": [round(ax, 2), round(ay, 2)],
+            "placed_bbox": [x0, y0, x0 + sw, y0 + sh],
+            "text_bbox": bbox,
+            "clipped": clipped,
+            "line_count": smeta["line_count"],
+            "lines": smeta["lines"],
+            "resolved_font": smeta["resolved_font"],
+        })
+        rec_layer = {k: layer[k] for k in TEXT_LAYER_DEFAULTS}
+        rec_layer.update(
+            text=layer["text"],
+            font=smeta["resolved_font"]["path"],
+        )
+        # Preserve automatic centering/sizing for auto-fit layers that had no explicit pos.
+        if p["auto_fit"]:
+            if layer.get("pos") is not None:
+                rec_layer["pos"] = list(layer["pos"])
+        else:
+            rec_layer["pos"] = [ax, ay]
+        resolved_layers.append(rec_layer)
+
+    comp[final_mask == 0.0] = base[final_mask == 0.0]
+    full_mask = mask_bytes(final_mask)
+    changed_mem = np.any(comp != base, axis=-1)
+    outside_mem = int(np.count_nonzero(changed_mem & (full_mask == 0)))
+    if outside_mem:
+        raise ValueError("Lossless invariant violated in text output")
+
+    ys_f, xs_f = np.where(full_mask != 0)
+    rendered_bbox = [int(xs_f.min()), int(ys_f.min()), int(xs_f.max()) + 1, int(ys_f.max()) + 1] if xs_f.size else None
+
+    resolved_recipe: dict[str, Any] = {k: p[k] for k in TEXT_TOP_DEFAULTS}
+    resolved_recipe.update(
+        original=str(paths["original"]) if has_original else None,
+        canvas_size=None if (has_original or p["auto_fit"]) else [full_w, full_h],
+        auto_fit=False if has_original else p["auto_fit"],
+        font_dir=str(font_dir) if font_dir is not None else None,
+        layers=resolved_layers,
+    )
+    report: dict[str, Any] = {
+        "status": "ok",
+        "command": f"text {mode}",
+        "orig_mode": orig_mode,
+        "canvas_size": [full_w, full_h],
+        "exif_orientation": orientation,
+        "has_icc_profile": bool(metadata.get("icc_profile")),
+        "layers": layer_reports,
+        "metrics": {
+            "rendered_bbox": rendered_bbox,
+            "any_clipped": any(lr["clipped"] for lr in layer_reports),
+            "pixels_changed_outside_alpha": outside_mem,
+            "total_pixels_modified": int(np.count_nonzero(changed_mem)),
+        },
+        "suggest": suggest,
+        "recipe": resolved_recipe,
+        "json_out": str(paths["json_out"]),
+    }
+
+    input_paths = tuple(path for key, path in paths.items() if key not in ("out", "json_out", "mask_out"))
+    with output_transaction(input_paths) as prepare:
+        if mode == "preview":
+            sheet = build_text_preview_sheet(comp, layer_reports, preview_max_dim=p["preview_max_dim"])
+            sheet.save(prepare(out_path))
+            report["preview_path"] = str(out_path)
+        else:
+            hashes: dict[str, str] = {}
+            if original_bytes is not None:
+                hashes["original_sha256"] = hashlib.sha256(original_bytes).hexdigest()
+            Image.fromarray(comp).save(prepare(out_path), format="PNG", **metadata)
+            output_bytes = out_path.read_bytes()
+            hashes["output_sha256"] = hashlib.sha256(output_bytes).hexdigest()
+            with Image.open(io.BytesIO(output_bytes)) as saved:
+                if saved.format != "PNG" or saved.mode != orig_mode or saved.size != (full_w, full_h):
+                    raise ValueError("Lossless audit failed: PNG format, dimensions or channels changed")
+                disk_pixels = np.asarray(saved)
+            del output_bytes
+            changed = np.any(disk_pixels != base, axis=-1)
+            outside = int(np.count_nonzero(changed & (full_mask == 0)))
+            if outside or not np.array_equal(disk_pixels, comp):
+                raise ValueError(f"Lossless disk audit failed: {outside} pixels changed outside effective alpha")
+            report["metrics"].update(
+                full_pixels_changed_outside_alpha=outside,
+                total_pixels_modified=int(np.count_nonzero(changed)),
+            )
+            report.update(output_path=str(out_path), hashes=hashes)
+            if "mask_out" in paths:
+                Image.fromarray(full_mask).save(prepare(paths["mask_out"]), format="PNG")
+                report["mask_out"] = str(paths["mask_out"])
+        content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+        prepare(paths["json_out"]).write_text(content + "\n", encoding="utf-8", newline="\r\n")
+        if mode == "render":
+            for key, path in paths.items():
+                if key != "out" and out_path.samefile(path):
+                    raise ValueError(f"Audited PNG aliases {key}: {path}")
+            if sha256_file(out_path) != hashes["output_sha256"]:
+                raise ValueError("Audited PNG changed after writing sidecars")
+    return report
+
+
+def _add_blur_common_args(parser):
+    parser.add_argument("--recipe", type=Path, help="Read raw options or the recipe in a previous JSON report")
+    parser.add_argument("--original", help="8-bit RGB/RGBA source image")
+    parser.add_argument("--out", help="Output path, required on the CLI or in the recipe (render: PNG)")
+    parser.add_argument("--json-out", help="Report path (default: output path with .json suffix)")
+    parser.add_argument("--radius", type=float, help="Gaussian blur radius in pixels [0,512] (default: 12.0)")
+    parser.add_argument("--strength", type=float, help="Blur blend strength [0,1] (default: 1.0)")
+    parser.add_argument("--blend-space", choices=BLUR_CHOICES["blend_space"], help="Default: srgb")
+    parser.add_argument("--base-alpha-mode", choices=BLUR_CHOICES["base_alpha_mode"], help="Default: source-over")
+    parser.add_argument("--roi", type=int, nargs=4, metavar=("X0", "Y0", "X1", "Y1"),
+                        help="Optional half-open rectangular region to blur (default: full canvas)")
+    parser.add_argument("--corner-radius", type=float, help="Rounded corner radius in px for --roi (default: 0.0)")
+    parser.add_argument("--region", action="append", type=parse_occluder_arg,
+                        help="Polygon selection 'x1,y1;x2,y2;x3,y3;...' to blur (repeatable)")
+    parser.add_argument("--mask", help="Optional full-canvas selection mask (white=blur)")
+    parser.add_argument("--invert-mask", action=argparse.BooleanOptionalAction, default=None,
+                        help="Invert the selection mask, e.g. keep subject sharp and blur background (default: off)")
+    parser.add_argument("--feather", type=float, help="Selection edge feather blur radius [0,512] (default: 0.0)")
+
+
+def _add_text_common_args(parser):
+    parser.add_argument("--recipe", type=Path, help="Read raw options or the recipe in a previous JSON report")
+    parser.add_argument("--spec", type=Path, help="Optional JSON layout spec with multiple text layers")
+    parser.add_argument("--original", help="8-bit RGB/RGBA base image (omit to render onto a transparent RGBA canvas)")
+    parser.add_argument("--canvas-size", type=int, nargs=2, metavar=("W", "H"),
+                        help="Transparent RGBA canvas W H when --original is omitted")
+    parser.add_argument("--auto-fit", action=argparse.BooleanOptionalAction, default=None,
+                        help="Auto-size transparent RGBA canvas tightly around rendered text (default: off)")
+    parser.add_argument("--auto-fit-padding", type=int, help="Margin in px around auto-fit text (default: 24)")
+    parser.add_argument("--out", help="Output path, required on the CLI or in the recipe (render: PNG)")
+    parser.add_argument("--json-out", help="Report path (default: output path with .json suffix)")
+    parser.add_argument("--text", help="Text content (use real newlines or --text-file for multi-line/complex text)")
+    parser.add_argument("--text-file", help="UTF-8 text file to render")
+    parser.add_argument("--font", help="Font file path, open-source catalog ID (e.g. noto-sans-sc, inter), or local family name")
+    parser.add_argument("--font-dir", help="Optional custom open-source font directory")
+    parser.add_argument("--font-size", type=int, help="Font size in pixels [4,2048] (default: 48)")
+    parser.add_argument("--weight", help="Font weight 100-900 or thin/light/regular/medium/semibold/bold/black")
+    parser.add_argument("--color", help="Text color as #RRGGBB[AA] or R,G,B[,A] (default: #FFFFFFFF)")
+    parser.add_argument("--opacity", type=float, help="Overall text layer opacity [0,1] (default: 1.0)")
+    parser.add_argument("--pos", type=float, nargs=2, metavar=("X", "Y"), help="Anchor coordinates in pixels (default: canvas center)")
+    parser.add_argument("--pos-frac", type=float, nargs=2, metavar=("FX", "FY"),
+                        help="Anchor position as fractions of canvas width/height (e.g. 0.5 0.85)")
+    parser.add_argument("--anchor", choices=TEXT_ANCHORS, help="9-point anchor: lt/mt/rt/lm/mm/rm/lb/mb/rb (default: mm)")
+    parser.add_argument("--max-width", type=float, help="Maximum line width in pixels for automatic wrapping")
+    parser.add_argument("--align", choices=TEXT_ALIGNS, help="Multi-line alignment (default: center)")
+    parser.add_argument("--line-spacing", type=float, help="Line-height multiplier [0.5,5.0] (default: 1.25)")
+    parser.add_argument("--letter-spacing", type=float, help="Extra spacing between characters in px (default: 0.0)")
+    parser.add_argument("--direction", choices=TEXT_DIRECTIONS, help="Text layout direction (default: horizontal)")
+    parser.add_argument("--rotate", type=float, help="Clockwise rotation in degrees [-360,360] (default: 0.0)")
+    parser.add_argument("--stroke-width", type=float, help="Outline stroke width in pixels [0,128] (default: 0.0)")
+    parser.add_argument("--stroke-color", help="Outline stroke color #RRGGBB[AA] or R,G,B[,A] (default: #000000FF)")
+    parser.add_argument("--shadow-offset", type=float, nargs=2, metavar=("DX", "DY"), help="Drop shadow offset in px (default: 0 0)")
+    parser.add_argument("--shadow-blur", type=float, help="Drop shadow Gaussian blur radius [0,256] (default: 0.0)")
+    parser.add_argument("--shadow-color", help="Drop shadow color #RRGGBB[AA] or R,G,B[,A] (default: #00000080)")
+    parser.add_argument("--glow-radius", type=float, help="Outer glow blur radius [0,256] (default: 0.0)")
+    parser.add_argument("--glow-color", help="Outer glow color #RRGGBB[AA] or R,G,B[,A] (default: #FFFFFFFF)")
+    parser.add_argument("--glow-strength", type=float, help="Outer glow intensity [0,5] (default: 0.0)")
+    parser.add_argument("--box-color", help="Optional rounded background badge color #RRGGBB[AA] or R,G,B[,A]")
+    parser.add_argument("--box-padding", type=int, nargs=2, metavar=("PX", "PY"), help="Background box horizontal/vertical padding (default: 16 12)")
+    parser.add_argument("--box-radius", type=float, help="Background box corner radius in px (default: 8.0)")
+    parser.add_argument("--blend-mode", choices=TEXT_BLEND_MODES, help="Layer blend mode (default: normal)")
+    parser.add_argument("--blend-space", choices=("srgb", "linear"), help="Blending color space (default: srgb)")
+    parser.add_argument("--base-alpha-mode", choices=("source-over", "preserve"), help="RGBA base alpha handling (default: source-over)")
+
+
 def build_parser():
     parser = JsonArgumentParser(description=__doc__)
     top = parser.add_subparsers(dest="module", required=True)
@@ -1561,7 +3070,55 @@ def build_parser():
     stg.add_argument("--matte-debug-dir", type=Path, help="Optional folder to save per-layer RGBA cutouts and alpha masks")
     stg.add_argument("--out", type=Path, required=True, help="Output lossless PNG path")
     stg.add_argument("--json-out", type=Path, help="Optional JSON audit report path")
+
+    blur_p = top.add_parser("blur", help="Deterministic full-canvas or masked/ROI Gaussian blur")
+    blur_actions = blur_p.add_subparsers(dest="action", required=True)
+    blur_prev = blur_actions.add_parser("preview", help="2x2 diagnostic sheet (rulers, mask, result, split compare)")
+    blur_rend = blur_actions.add_parser("render", help="Full-resolution lossless PNG and disk audit")
+    _add_blur_common_args(blur_prev)
+    _add_blur_common_args(blur_rend)
+    blur_prev.add_argument("--preview-max-dim", type=int, help="Max edge length per preview panel [64,4096] (default: 960)")
+    blur_rend.add_argument("--mask-out", help="Optional full-canvas effective blur mask PNG")
+
+    text_p = top.add_parser("text", help="Deterministic typography overlay or transparent text PNG export")
+    text_actions = text_p.add_subparsers(dest="action", required=True)
+    text_prev = text_actions.add_parser("preview", help="2-panel diagnostic sheet (rulers, anchor, bbox, clean preview)")
+    text_rend = text_actions.add_parser("render", help="Full-resolution lossless PNG and disk audit")
+    _add_text_common_args(text_prev)
+    _add_text_common_args(text_rend)
+    text_prev.add_argument("--preview-max-dim", type=int, help="Max edge length per preview panel [64,4096] (default: 960)")
+    text_rend.add_argument("--mask-out", help="Optional full-canvas effective text alpha mask PNG")
+
+    fonts_p = top.add_parser("fonts", help="Inspect local system fonts and manage on-demand Google Fonts catalog")
+    fonts_actions = fonts_p.add_subparsers(dest="action", required=True)
+    for act_name, act_help in (
+        ("check", "Check installed local + open-source fonts and output Agent guidance + download links"),
+        ("list", "List curated open-source Google Fonts, sizes, presets, and GitHub links"),
+    ):
+        fp = fonts_actions.add_parser(act_name, help=act_help)
+        fp.add_argument("--lang", choices=("all", "zh", "en"), default="all", help="Language filter (default: all)")
+        fp.add_argument("--search", help="Substring filter for font names")
+        fp.add_argument("--dir", dest="font_dir", help="Custom open-source font directory")
+        if act_name == "check":
+            fp.add_argument("--all-system", action="store_true", help="Include full scanned system font list")
+    f_inst = fonts_actions.add_parser("install", help="Download selected open-source Google Fonts into user font dir")
+    f_inst.add_argument("--preset", choices=("quick", "en", "zh-light", "all"), help="Curated font preset to install")
+    f_inst.add_argument("--install", nargs="+", metavar="FONT_ID", help="Specific open-source font IDs to install")
+    f_inst.add_argument("--dir", dest="font_dir", help="Custom open-source font directory")
+    f_inst.add_argument("--mirror", help="Optional GitHub mirror prefix or template ({url} / {path})")
+    f_inst.add_argument("--force", action="store_true", help="Re-download fonts even if already installed")
+    f_inst.add_argument("--dry-run", action="store_true", help="Preview download URLs and sizes without downloading")
+    f_inst.add_argument("--timeout", type=float, default=45.0, help="Per-file timeout in seconds (default: 45)")
+    f_inst.add_argument("--register-user-fonts", action="store_true",
+                        help="On Windows, also copy downloaded fonts to the user Windows Fonts folder")
     return parser
+
+
+def _load_recipe_dict(recipe_path: Path) -> dict[str, Any]:
+    loaded = json.loads(recipe_path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("recipe", loaded), dict):
+        raise ValueError("Expected a JSON recipe object or a report containing one")
+    return dict(loaded.get("recipe", loaded))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1604,16 +3161,125 @@ def main(argv: list[str] | None = None) -> int:
                     params[k] = v
             report = run_stage(params)
             code = 0 if report["status"] == "ok" else 2
+        elif module == "blur":
+            mode = args.pop("action")
+            recipe_path = args.pop("recipe")
+            params = {}
+            if recipe_path is not None:
+                recipe_path = recipe_path.expanduser().resolve()
+                params.update(_load_recipe_dict(recipe_path))
+            args["regions"] = args.pop("region")
+            params.update({k: v for k, v in args.items() if v is not None})
+            report = run_blur(params, mode, recipe_path=recipe_path)
+            code = 0 if report["status"] == "ok" else 2
+        elif module == "text":
+            mode = args.pop("action")
+            recipe_path = args.pop("recipe")
+            spec_path = args.pop("spec")
+            params = {}
+            if recipe_path is not None:
+                recipe_path = recipe_path.expanduser().resolve()
+                params.update(_load_recipe_dict(recipe_path))
+            if spec_path is not None:
+                spec_path = spec_path.expanduser().resolve()
+                loaded_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded_spec, dict):
+                    raise ValueError("Expected a JSON object for --spec")
+                params.update(loaded_spec)
+            layer_keys = TEXT_LAYER_DEFAULTS.keys() | {"text", "text_file", "pos", "pos_frac"}
+            cli_overrides = {k: v for k, v in args.items() if v is not None}
+
+            # Reconcile mutually exclusive canvas source overrides cleanly when switching modes.
+            cli_has_orig = "original" in cli_overrides
+            cli_has_auto = cli_overrides.get("auto_fit") is True
+            cli_has_canvas = "canvas_size" in cli_overrides
+            if cli_has_orig and not cli_has_auto and not cli_has_canvas:
+                params.pop("canvas_size", None)
+                params["auto_fit"] = False
+            elif cli_has_auto and not cli_has_orig and not cli_has_canvas:
+                params.pop("original", None)
+                params.pop("canvas_size", None)
+            elif cli_has_canvas and not cli_has_orig and not cli_has_auto:
+                params.pop("original", None)
+                params["auto_fit"] = False
+
+            def _apply_layer_overrides(target_layer: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+                merged = dict(target_layer)
+                if "pos_frac" in overrides and "pos" not in overrides:
+                    merged.pop("pos", None)
+                if "pos" in overrides and "pos_frac" not in overrides:
+                    merged.pop("pos_frac", None)
+                if "text" in overrides and "text_file" not in overrides:
+                    merged.pop("text_file", None)
+                if "text_file" in overrides and "text" not in overrides:
+                    merged.pop("text", None)
+                merged.update(overrides)
+                return merged
+
+            layer_overrides = {k: v for k, v in cli_overrides.items() if k in layer_keys}
+            if isinstance(params.get("layers"), list):
+                if len(params["layers"]) > 1 and layer_overrides:
+                    raise ValueError(
+                        "Cannot apply single-layer CLI overrides "
+                        f"({', '.join(sorted(layer_overrides))}) to a multi-layer recipe/spec; "
+                        "edit the spec/recipe JSON instead"
+                    )
+                if len(params["layers"]) == 1 and layer_overrides:
+                    if not isinstance(params["layers"][0], dict):
+                        raise ValueError("text layer[0] must be a JSON object")
+                    params["layers"] = [_apply_layer_overrides(params["layers"][0], layer_overrides)]
+                for k, v in cli_overrides.items():
+                    if k not in layer_keys:
+                        params[k] = v
+            else:
+                params = _apply_layer_overrides(params, cli_overrides)
+            report = run_text(params, mode, recipe_path=recipe_path, spec_path=spec_path)
+            code = 0 if report["status"] == "ok" else 2
+        elif module == "fonts":
+            action = args.pop("action")
+            if action == "check":
+                report = install_fonts.build_font_check_report(
+                    lang=args["lang"],
+                    font_dir=args["font_dir"],
+                    search=args["search"],
+                    include_all_system=args["all_system"],
+                )
+                code = 0
+            elif action == "list":
+                chk = install_fonts.build_font_check_report(
+                    lang=args["lang"],
+                    font_dir=args["font_dir"],
+                    search=args["search"],
+                )
+                report = {
+                    "status": "ok",
+                    "command": "fonts list",
+                    "open_source_font_dir": chk["open_source_font_dir"],
+                    "source_repo": chk["source_repo"],
+                    "cjk_release_repo": chk["cjk_release_repo"],
+                    "presets": chk["presets"],
+                    "open_source_fonts": chk["open_source_fonts"],
+                }
+                code = 0
+            else:
+                report = install_fonts.install_open_source_fonts(
+                    font_ids=args["install"],
+                    preset=args["preset"],
+                    font_dir=args["font_dir"],
+                    mirror=args["mirror"],
+                    force=args["force"],
+                    dry_run=args["dry_run"],
+                    timeout=args["timeout"],
+                    register_user_fonts=args["register_user_fonts"],
+                )
+                code = 0 if report["status"] in ("ok", "dry_run") else 1
         else:
             mode = args.pop("action")
             recipe_path = args.pop("recipe")
             params = {}
             if recipe_path is not None:
                 recipe_path = recipe_path.expanduser().resolve()
-                loaded = json.loads(recipe_path.read_text(encoding="utf-8"))
-                if not isinstance(loaded, dict) or not isinstance(loaded.get("recipe", loaded), dict):
-                    raise ValueError("Expected a JSON recipe object or a report containing one")
-                params.update(loaded.get("recipe", loaded))
+                params.update(_load_recipe_dict(recipe_path))
             if args["width_frac"] is not None and args["width_px"] is None:
                 params.pop("width_px", None)
             if args["anchor_index"] is not None and args["center"] is None:
@@ -1624,7 +3290,7 @@ def main(argv: list[str] | None = None) -> int:
             code = 0 if report["status"] == "ok" else 2
     except (ValueError, OSError, ArithmeticError, Image.DecompressionBombError) as exc:
         report, code = {"status": "error", "error": str(exc)}, 1
-    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    install_fonts.emit_json(report)
     return code
 
 
