@@ -1574,5 +1574,353 @@ class FontManagerTests(unittest.TestCase):
         self.assertEqual(parsed["display_name"], "Noto Sans SC (思源黑体)")
 
 
+class AtmosphereTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = ROOT / "temp"
+        if not cls.scratch.exists():
+            cls.scratch.mkdir()
+            cls.addClassCleanup(cls.scratch.rmdir)
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="ic_atmo_", dir=self.scratch)
+        self.tmp = Path(self._td.name)
+        self.addCleanup(self._td.cleanup)
+
+    def invoke_cli(self, argv, expected_code=0):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli.main([str(a) for a in argv])
+        self.assertEqual(code, expected_code, buf.getvalue())
+        return json.loads(buf.getvalue())
+
+    def _make_synthetic_scene(self) -> Path:
+        # Synthetic 320x420 RGB scene: cool dark-blue upper backdrop, ivory-white cloth strips on sides,
+        # warm light skin torso in center with dark thin contour lines and a bright specular dot.
+        arr = np.zeros((420, 320, 3), dtype=np.uint8)
+        arr[:, :] = (24, 42, 82)  # cool night blue
+        arr[120:, 20:95] = (242, 236, 224)  # ivory cloth left
+        arr[120:, 225:300] = (242, 236, 224)  # ivory cloth right
+        arr[140:380, 100:220] = (244, 214, 198)  # warm fair skin
+        arr[140:380, 100:102] = (55, 38, 32)  # dark contour line
+        arr[200:212, 154:166] = (254, 250, 248)  # bright specular highlight
+        path = self.tmp / "scene.png"
+        Image.fromarray(arr).save(path)
+        return path
+
+    def test_atmosphere_preview_render_replay_and_lossless_audit(self):
+        src = self._make_synthetic_scene()
+        spec = {
+            "flushes": [
+                {
+                    "center": [160, 220],
+                    "radius": [52, 42],
+                    "color": "#FF6476",
+                    "strength": 0.45,
+                    "mode": "subsurface",
+                    "chroma_gate": "warm-skin",
+                    "highlight_protect": 0.7,
+                    "lineart_protect": 0.9,
+                }
+            ],
+            "wisps": [
+                {
+                    "origin": [130, 150],
+                    "height": 110,
+                    "width": 55,
+                    "drift_x": -12,
+                    "opacity": 0.35,
+                    "strands": 4,
+                    "seed": 42,
+                }
+            ],
+            "bloom": {
+                "strength": 0.14,
+                "radius": 18.0,
+                "threshold": 0.65,
+                "color": "#FFD4C8",
+                "chroma_gate": "warm-skin",
+                "roi": [95, 135, 225, 385],
+            },
+            "occluders": [[[140, 155], [180, 155], [180, 185], [140, 185]]],
+            "occluder_feather": 0.0,
+        }
+        spec_path = self.tmp / "spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+        prev_out = self.tmp / "prev.png"
+        prev = self.invoke_cli([
+            "atmosphere", "preview",
+            "--original", src,
+            "--spec", spec_path,
+            "--out", prev_out,
+        ], 0)
+        self.assertEqual(prev["status"], "ok")
+        self.assertTrue(prev_out.is_file())
+        self.assertEqual(prev["metrics"]["flush_count"], 1)
+        self.assertEqual(prev["metrics"]["wisp_count"], 1)
+        self.assertTrue(prev["metrics"]["bloom_active"])
+
+        rend_out = self.tmp / "final.png"
+        mask_out = self.tmp / "final_mask.png"
+        rend = self.invoke_cli([
+            "atmosphere", "render",
+            "--recipe", prev["json_out"],
+            "--out", rend_out,
+            "--mask-out", mask_out,
+        ], 0)
+        self.assertEqual(rend["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        self.assertGreater(rend["metrics"]["total_pixels_modified"], 500)
+
+        # Determinism: second render from same recipe must produce identical SHA-256.
+        rend2_out = self.tmp / "final2.png"
+        rend2 = self.invoke_cli([
+            "atmosphere", "render",
+            "--recipe", prev["json_out"],
+            "--out", rend2_out,
+        ], 0)
+        self.assertEqual(rend["hashes"]["output_sha256"], rend2["hashes"]["output_sha256"])
+
+        base_arr = np.asarray(Image.open(src))
+        out_arr = np.asarray(Image.open(rend_out))
+        # Occluder interior must be strictly unchanged.
+        self.assertTrue(np.array_equal(base_arr[160:180, 145:175], out_arr[160:180, 145:175]))
+        # Warm-skin flush must redden the skin center (R-G increases) without tinting distant blue backdrop or ivory cloth.
+        skin_before = base_arr[225, 160].astype(np.int32)
+        skin_after = out_arr[225, 160].astype(np.int32)
+        self.assertGreater(int(skin_after[0] - skin_after[1]), int(skin_before[0] - skin_before[1]) + 4)
+        self.assertTrue(np.array_equal(base_arr[350, 50], out_arr[350, 50]))
+        # Rising vapor wisp should brighten the dark-blue backdrop above origin (x=125, y=90).
+        self.assertGreater(float(out_arr[70:120, 100:155].mean()), float(base_arr[70:120, 100:155].mean()) + 1.0)
+
+    def test_atmosphere_rejects_invalid_options_and_path_collisions(self):
+        src = self._make_synthetic_scene()
+        bad_spec = self.tmp / "bad.json"
+        bad_spec.write_text(json.dumps({"flushes": [{"center": [10, 10], "radius": [20, 20], "unknown_key": 1}]}), encoding="utf-8")
+        res = self.invoke_cli(["atmosphere", "render", "--original", src, "--spec", bad_spec, "--out", self.tmp / "x.png"], 1)
+        self.assertEqual(res["status"], "error")
+        self.assertIn("Unknown option", res["error"])
+
+        ok_spec = self.tmp / "ok.json"
+        ok_spec.write_text(json.dumps({"flushes": [], "wisps": []}), encoding="utf-8")
+        # Output path must not collide with original or spec.
+        col = self.invoke_cli(["atmosphere", "render", "--original", src, "--spec", ok_spec, "--out", src], 1)
+        self.assertEqual(col["status"], "error")
+
+    def test_atmosphere_v2_terminator_wetness_gap_wisp_and_ambient_haze(self):
+        # Synthetic scene with a smooth light-to-shadow gradient on warm skin so terminator & wetness can be verified.
+        arr = np.zeros((320, 280, 3), dtype=np.uint8)
+        arr[:, :] = (20, 36, 70)  # dark cool backdrop
+        yy, xx = np.mgrid[60:280, 60:220]
+        # Left side lit, right side shaded across x=140
+        lit = np.clip((155.0 - xx) / 30.0, 0.0, 1.0)
+        r = 248.0 * lit + 205.0 * (1.0 - lit)
+        g = 220.0 * lit + 170.0 * (1.0 - lit)
+        b = 204.0 * lit + 158.0 * (1.0 - lit)
+        arr[60:280, 60:220, 0] = np.rint(r).astype(np.uint8)
+        arr[60:280, 60:220, 1] = np.rint(g).astype(np.uint8)
+        arr[60:280, 60:220, 2] = np.rint(b).astype(np.uint8)
+        src = self.tmp / "grad_skin.png"
+        Image.fromarray(arr).save(src)
+
+        spec = {
+            "terminator": {
+                "strength": 0.45,
+                "sigma": 12.0,
+                "gain": 6.0,
+                "color": "#FF6A45",
+                "chroma_gate": "warm-skin",
+                "zones": [{"center": [140, 170], "radius": [75, 100]}],
+            },
+            "wetness": {
+                "darken": 0.04,
+                "sat_boost": 0.16,
+                "spec_boost": 0.30,
+                "spec_threshold": 0.78,
+                "chroma_gate": "warm-skin",
+                "roi": [55, 55, 225, 285],
+            },
+            "wisps": [
+                {
+                    "origin": [100, 100],
+                    "gap": 24.0,
+                    "height": 70.0,
+                    "width": 45.0,
+                    "opacity": 0.35,
+                    "breakup": 0.4,
+                    "seed": 7,
+                }
+            ],
+            "ambient_haze": {
+                "strength": 0.08,
+                "color": "#DDE8F8",
+                "max_luma": 0.35,
+                "luma_feather": 0.10,
+                "roi": [0, 0, 280, 120],
+            },
+        }
+        spec_path = self.tmp / "v2_spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        out_png = self.tmp / "v2_out.png"
+        rep = self.invoke_cli(["atmosphere", "render", "--original", src, "--spec", spec_path, "--out", out_png], 0)
+        self.assertTrue(rep["metrics"]["terminator_active"])
+        self.assertTrue(rep["metrics"]["wetness_active"])
+        self.assertTrue(rep["metrics"]["ambient_haze_active"])
+        self.assertEqual(rep["metrics"]["full_pixels_changed_outside_alpha"], 0)
+
+        base_a = np.asarray(Image.open(src), dtype=np.float32)
+        out_a = np.asarray(Image.open(out_png), dtype=np.float32)
+        # Shadow-transition column near x=150 should gain warm chroma (R-B increases) vs original.
+        self.assertGreater(
+            float((out_a[130:210, 148:158, 0] - out_a[130:210, 148:158, 2]).mean()),
+            float((base_a[130:210, 148:158, 0] - base_a[130:210, 148:158, 2]).mean()) + 3.0,
+        )
+        # Shaded non-specular wet skin near x=190 should slightly darken while raising warm saturation (R-B).
+        self.assertLess(float(out_a[130:210, 185:205].mean()), float(base_a[130:210, 185:205].mean()) - 1.0)
+        self.assertGreater(
+            float((out_a[130:210, 185:205, 0] - out_a[130:210, 185:205, 2]).mean()),
+            float((base_a[130:210, 185:205, 0] - base_a[130:210, 185:205, 2]).mean()) + 1.5,
+        )
+        # Lit skin plane near x=80 should gain bright specular lift without being dragged down by diffuse darkening.
+        self.assertGreater(float(out_a[130:210, 75:95].mean()), float(base_a[130:210, 75:95].mean()) + 1.0)
+        # Dark top backdrop (roi y<120) should brighten via ambient_haze while bottom backdrop (y>290) stays unchanged.
+        self.assertGreater(float(out_a[10:40, 10:40].mean()), float(base_a[10:40, 10:40].mean()) + 2.0)
+        self.assertTrue(np.array_equal(base_a[295:315, 10:40], out_a[295:315, 10:40]))
+
+    def test_atmosphere_v3_gloss_droplets_and_rim_lossless(self):
+        src = self._make_synthetic_scene()
+        spec = {
+            "gloss": [
+                {
+                    "points": [[115, 190], [140, 215], [168, 225]],
+                    "width": 10.0,
+                    "opacity": 0.65,
+                    "sharpness": 3.0,
+                    "asymmetry": 0.4,
+                    "breakup": 0.25,
+                    "contrast_dip": 0.06,
+                    "chroma_gate": "warm-skin",
+                    "seed": 3,
+                }
+            ],
+            "droplets": [
+                {
+                    "center": [195, 235],
+                    "radius": [4.5, 6.5],
+                    "opacity": 0.85,
+                    "trail_length": 36.0,
+                    "trail_drift": -3.0,
+                    "chroma_gate": "warm-skin",
+                }
+            ],
+            "rim": {
+                "strength": 0.35,
+                "color": "#CFE6FF",
+                "sigma": 6.0,
+                "gain": 5.5,
+                "side": "left",
+                "chroma_gate": "warm-skin",
+            },
+        }
+        spec_path = self.tmp / "v3_spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        prev_png = self.tmp / "v3_prev.png"
+        out_png = self.tmp / "v3_out.png"
+        prev = self.invoke_cli(["atmosphere", "preview", "--original", src, "--spec", spec_path, "--out", prev_png], 0)
+        self.assertEqual(prev["metrics"]["gloss_count"], 1)
+        self.assertEqual(prev["metrics"]["droplet_count"], 1)
+        self.assertTrue(prev["metrics"]["rim_active"])
+        rep = self.invoke_cli(["atmosphere", "render", "--recipe", prev["json_out"], "--out", out_png], 0)
+        self.assertEqual(rep["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        base_a = np.asarray(Image.open(src), dtype=np.float32)
+        out_a = np.asarray(Image.open(out_png), dtype=np.float32)
+        # Gloss ribbon center near (140, 215) must visibly brighten over pale skin.
+        self.assertGreater(float(out_a[212:219, 137:144].mean()), float(base_a[212:219, 137:144].mean()) + 3.0)
+        # Droplet patch around (195, 235) must exhibit both dark shadow and bright highlight modulation.
+        patch_diff = out_a[226:246, 187:203] - base_a[226:246, 187:203]
+        self.assertGreater(float(patch_diff.max()), 4.0)
+        self.assertLess(float(patch_diff.min()), -4.0)
+        # Distant backdrop outside skin must stay untouched.
+        self.assertTrue(np.array_equal(base_a[10:40, 10:40], out_a[10:40, 10:40]))
+
+    def test_atmosphere_edge_cases_validation_rgba_linear_mask_and_replay(self):
+        # P1-1 regression: tall wisp near top edge (low max density <= 1e-4) must not raise IndexError.
+        tiny = self.tmp / "tiny64.png"
+        Image.new("RGB", (64, 64), (20, 30, 60)).save(tiny)
+        wisp_edge = self.tmp / "wisp_edge.json"
+        wisp_edge.write_text(json.dumps({"wisps": [{"origin": [32, 1], "height": 512}]}), encoding="utf-8")
+        rep_w = self.invoke_cli(["atmosphere", "render", "--original", tiny, "--spec", wisp_edge, "--out", self.tmp / "w_out.png"], 0)
+        self.assertEqual(rep_w["metrics"]["full_pixels_changed_outside_alpha"], 0)
+
+        # P1-2 regression: source-over is explicitly rejected; RGBA preserve leaves alpha==0 untouched.
+        rgba_src = self.tmp / "rgba.png"
+        rgba_arr = np.zeros((80, 80, 4), dtype=np.uint8)
+        rgba_arr[20:60, 20:60] = (40, 40, 60, 180)
+        Image.fromarray(rgba_arr, mode="RGBA").save(rgba_src)
+        bad_alpha = self.tmp / "bad_alpha.json"
+        bad_alpha.write_text(json.dumps({"base_alpha_mode": "source-over", "ambient_haze": {"strength": 0.5}}), encoding="utf-8")
+        res_a = self.invoke_cli(["atmosphere", "render", "--original", rgba_src, "--spec", bad_alpha, "--out", self.tmp / "ra.png"], 1)
+        self.assertIn("preserve", res_a["error"])
+
+        ok_rgba = self.tmp / "ok_rgba.json"
+        ok_rgba.write_text(json.dumps({"blend_space": "linear", "ambient_haze": {"strength": 0.4, "max_luma": 0.8}}), encoding="utf-8")
+        rgba_out = self.tmp / "rgba_out.png"
+        rep_rgba = self.invoke_cli(["atmosphere", "render", "--original", rgba_src, "--spec", ok_rgba, "--out", rgba_out], 0)
+        self.assertEqual(rep_rgba["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        out_rgba_arr = np.asarray(Image.open(rgba_out))
+        self.assertTrue(np.array_equal(out_rgba_arr[..., 3], rgba_arr[..., 3]))
+        self.assertTrue(np.array_equal(out_rgba_arr[:15, :15], rgba_arr[:15, :15]))
+        # Replay directly from render report JSON must match SHA-256 identically.
+        rgba_replay = self.tmp / "rgba_replay.png"
+        rep_replay = self.invoke_cli(["atmosphere", "render", "--recipe", rep_rgba["json_out"], "--out", rgba_replay], 0)
+        self.assertEqual(rep_rgba["hashes"]["output_sha256"], rep_replay["hashes"]["output_sha256"])
+
+        # P1-3 regression: falsy non-list containers & invalid occluders + --occluder must cleanly return exit 1.
+        for bad_payload in [
+            {"gloss": {}},
+            {"droplets": 0},
+            {"flushes": ""},
+            {"wisps": {}},
+            {"occluders": False},
+        ]:
+            bp = self.tmp / "bad_list.json"
+            bp.write_text(json.dumps(bad_payload), encoding="utf-8")
+            err = self.invoke_cli(["atmosphere", "render", "--original", tiny, "--spec", bp, "--out", self.tmp / "bl.png"], 1)
+            self.assertEqual(err["status"], "error")
+        occ_int = self.tmp / "occ_int.json"
+        occ_int.write_text(json.dumps({"occluders": 1}), encoding="utf-8")
+        err_occ = self.invoke_cli(
+            ["atmosphere", "render", "--original", tiny, "--spec", occ_int, "--occluder", "0,0;20,0;20,20", "--out", self.tmp / "bo.png"],
+            1,
+        )
+        self.assertIn("occluders", err_occ["error"])
+
+        # P2-1 regression: translucent color alpha rejected; tiny gloss opacity leaves canvas untouched.
+        bad_col = self.tmp / "bad_col.json"
+        bad_col.write_text(json.dumps({"flushes": [{"center": [32, 32], "radius": [16, 16], "color": "#FF000000", "mode": "tint"}]}), encoding="utf-8")
+        err_col = self.invoke_cli(["atmosphere", "render", "--original", tiny, "--spec", bad_col, "--out", self.tmp / "bc.png"], 1)
+        self.assertIn("opaque RGB", err_col["error"])
+
+        src = self._make_synthetic_scene()
+        tiny_gloss = self.tmp / "tiny_gloss.json"
+        tiny_gloss.write_text(json.dumps({"gloss": [{"points": [[120, 190], [170, 220]], "opacity": 0.0001, "contrast_dip": 0.08}]}), encoding="utf-8")
+        tg_out = self.tmp / "tg.png"
+        rep_tg = self.invoke_cli(["atmosphere", "render", "--original", src, "--spec", tiny_gloss, "--out", tg_out], 0)
+        self.assertEqual(rep_tg["metrics"]["total_pixels_modified"], 0)
+        self.assertTrue(np.array_equal(np.asarray(Image.open(src)), np.asarray(Image.open(tg_out))))
+
+        # External --mask restricts edits strictly inside white half.
+        ext_mask = self.tmp / "ext_mask.png"
+        m_arr = np.zeros((420, 320), dtype=np.uint8)
+        m_arr[:, :160] = 255
+        Image.fromarray(m_arr, mode="L").save(ext_mask)
+        haze_sp = self.tmp / "haze_sp.json"
+        haze_sp.write_text(json.dumps({"ambient_haze": {"strength": 0.35, "max_luma": 0.8}}), encoding="utf-8")
+        m_out = self.tmp / "m_out.png"
+        rep_m = self.invoke_cli(["atmosphere", "render", "--original", src, "--spec", haze_sp, "--mask", ext_mask, "--out", m_out], 0)
+        self.assertEqual(rep_m["metrics"]["full_pixels_changed_outside_alpha"], 0)
+        self.assertTrue(np.array_equal(np.asarray(Image.open(src))[:, 160:], np.asarray(Image.open(m_out))[:, 160:]))
+
+
 if __name__ == "__main__":
     unittest.main()

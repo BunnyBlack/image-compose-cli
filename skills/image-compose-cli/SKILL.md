@@ -1,6 +1,6 @@
 ---
 name: image-compose-cli
-description: Use when projecting decals onto curved surfaces, staging multi-subject composites, applying lossless full/masked Gaussian blur, adding typography overlays or transparent text PNGs, or checking and installing open-source Google Fonts for text rendering.
+description: Use when projecting decals onto curved surfaces, staging multi-subject composites, applying lossless full/masked Gaussian blur, adding deterministic atmospheric overlays (local surface flush, rising vapor wisps, warm bloom), adding typography overlays or transparent text PNGs, or checking and installing open-source Google Fonts for text rendering.
 ---
 
 # Image Compose CLI（非 PS 确定性融合、高斯模糊与排版技能）
@@ -24,6 +24,7 @@ description: Use when projecting decals onto curved surfaces, staging multi-subj
 | **`blur`（`preview` / `render`）** | **可用** | 确定性浮点高斯模糊（全图、圆角 ROI、多边形选区、外部掩膜或 `--invert-mask` 背景虚化 + 边缘羽化 + `srgb/linear` + 预乘 Alpha 防黑边），选区外逐像素 0 改动 |
 | **`text`（`preview` / `render`）** | **可用** | 确定性文字排版叠图或独立透明文字 PNG 导出（`--auto-fit` / `--canvas-size`，可直接喂给 `decal` 曲面贴合）；支持可变字体字重、中英文自动换行、横/竖排、字距、旋转、描边、投影、外发光、圆角底牌与多图层 `--spec` |
 | **`fonts`（`check` / `list` / `install`）** | **可用** | 扫描本机系统字体并核对精选 Google 开源字体（SIL OFL 1.1）安装状态，提供官方 GitHub 下载链接、按需安装脚本与可选 `--mirror` 镜像加速 |
+| **`atmosphere`（`preview` / `render`）** | **可用** | 确定性多层表面与空气氛围合成：连续局部柔彩（`flushes`）、基于原图光影的明暗交界暖边（`terminator`）、湿润表面微深与锐利水光（`wetness`）、曲面非对称高光带（`gloss`）、透镜水珠与水痕（`droplets`）、轮廓微反光（`rim`）、离体间隙断续上升细缕蒸汽（`wisps`）、暗部后景空气湿雾（`ambient_haze`）与受光柔和光晕（`bloom`），支持 `--spec`/`--recipe`、`--occluder` 保护与零像素外溢无损审计 |
 | **`through-cloth`**（规划中） | 待扩展 | 隔半透薄纱/织物透纹（确定性微散射柔化 + 织物暗部乘法 + 遮挡边界） |
 | **`blend` / `color-match`**（规划中） | 待扩展 | 多图层确定性混合、色温/环境光匹配、局部高光与阴影迁移 |
 | **`blender-decal`**（二期后端） | 待扩展 | 当姿态超出 2D 圆柱闸门（`|yaw|>35°`、深折痕挤压、大侧转扭曲）时，无头 Blender 渲染透明贴花通道再走同一套遮挡合成 |
@@ -97,6 +98,24 @@ python -B skills/image-compose-cli/scripts/image_compose.py text render \
 ```
 
 若需要把文字贴到瓶身/衣物等曲面上：去掉 `--original`，改传 `--auto-fit` 渲染出透明底 RGBA 文字 PNG，再喂给 `decal preview/render`。完整参数见 [模糊、排版与字体指南](references/blur-and-text-guide.md)。
+
+### 4. 多层表面与空气氛围合成（`atmosphere preview` → `atmosphere render`）
+
+```bash
+# 第 1 轮：编写 JSON spec（flushes / terminator / wetness / gloss / droplets / rim / wisps / ambient_haze / bloom / occluders）并输出四宫格诊断图
+python -B skills/image-compose-cli/scripts/image_compose.py atmosphere preview \
+  --original temp/<job>/base.png \
+  --spec temp/<job>/atmo_spec.json \
+  --out temp/<job>/atmo_preview.png
+
+# 第 2 轮：核对引导层、三通道效果热力图与左右分屏后，复用配方全分辨率无损输出（强制断言掩膜外像素 0 改动）
+python -B skills/image-compose-cli/scripts/image_compose.py atmosphere render \
+  --recipe temp/<job>/atmo_preview.json \
+  --out temp/<job>/atmo_final.png
+```
+
+- **严格输入契约**：`atmosphere` 作为在位表面/空气滤镜仅支持 `base_alpha_mode: "preserve"`（RGBA 透明区保持逐像素不变，传 `"source-over"` 将显式报错）；各层颜色须为不透明 RGB（禁止非 255 Alpha，强度由 `strength`/`opacity` 控制）；列表类字段（`flushes`/`gloss`/`droplets`/`wisps`/`occluders`）仅允许 JSON 数组或 `null`，传入 `{}`/`0`/`""`/`false` 等非列表值均拒绝报错。
+- **实用调参建议**：若底图本身已有细腻材质高光，优先用 `wetness`（微压暗漫反射＋放大原生高光峰）而非高强度大面积 `gloss` 条带；`droplets` 宜少而精、错落尺寸并避免千篇一律长尾；用 `--occluder` 或 `--mask` 保护主体焦点区域。
 
 ---
 

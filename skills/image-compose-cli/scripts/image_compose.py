@@ -1,4 +1,4 @@
-"""Deterministic image-compositing CLI: decal projection, stage compositing, Gaussian blur, and typography."""
+"""Deterministic image-compositing CLI: decal projection, stage compositing, Gaussian blur, typography, and atmospheric effects."""
 
 from __future__ import annotations
 
@@ -2971,6 +2971,1697 @@ def run_text(
     return report
 
 
+ATMO_FLUSH_DEFAULTS: dict[str, Any] = dict(
+    color="#FF6B78",
+    strength=0.32,
+    rotate=0.0,
+    falloff=1.8,
+    mode="subsurface",
+    highlight_protect=0.65,
+    lineart_protect=0.85,
+    chroma_gate="none",
+)
+ATMO_WISP_DEFAULTS: dict[str, Any] = dict(
+    height=220.0,
+    width=90.0,
+    gap=0.0,
+    drift_x=14.0,
+    opacity=0.28,
+    color="#FFF8F2",
+    strands=4,
+    curl=1.0,
+    softness=9.0,
+    turbulence=0.55,
+    breakup=0.35,
+    blend_mode="screen",
+    seed=0,
+)
+ATMO_TERMINATOR_DEFAULTS: dict[str, Any] = dict(
+    strength=0.0,
+    sigma=14.0,
+    gain=5.5,
+    color="#FF6D4A",
+    highlight_protect=0.75,
+    lineart_protect=0.92,
+    chroma_gate="warm-skin",
+    roi=None,
+    zones=None,
+)
+ATMO_WETNESS_DEFAULTS: dict[str, Any] = dict(
+    darken=0.0,
+    sat_boost=0.0,
+    spec_boost=0.0,
+    spec_threshold=0.78,
+    spec_sharpness=3.5,
+    spec_color="#FFFBF6",
+    lineart_protect=0.90,
+    chroma_gate="warm-skin",
+    roi=None,
+    zones=None,
+)
+ATMO_HAZE_DEFAULTS: dict[str, Any] = dict(
+    strength=0.0,
+    color="#E8F0FA",
+    max_luma=0.55,
+    luma_feather=0.18,
+    roi=None,
+)
+ATMO_BLOOM_DEFAULTS: dict[str, Any] = dict(
+    strength=0.0,
+    radius=28.0,
+    threshold=0.62,
+    color="#FFD8CE",
+    chroma_gate="none",
+    roi=None,
+)
+ATMO_GLOSS_DEFAULTS: dict[str, Any] = dict(
+    width=12.0,
+    opacity=0.45,
+    color="#FFFDF8",
+    sharpness=2.6,
+    asymmetry=0.35,
+    taper=0.85,
+    breakup=0.30,
+    contrast_dip=0.05,
+    lineart_protect=0.94,
+    chroma_gate="warm-skin",
+    seed=0,
+)
+ATMO_DROPLET_DEFAULTS: dict[str, Any] = dict(
+    radius=[3.2, 4.8],
+    rotate=0.0,
+    opacity=0.80,
+    shadow_strength=0.42,
+    highlight_strength=0.92,
+    trail_length=0.0,
+    trail_drift=0.0,
+    light_angle=-65.0,
+    lineart_protect=0.88,
+    chroma_gate="warm-skin",
+)
+ATMO_RIM_DEFAULTS: dict[str, Any] = dict(
+    strength=0.0,
+    color="#D8EBFF",
+    sigma=7.0,
+    gain=5.5,
+    side="both",
+    lineart_protect=0.88,
+    chroma_gate="warm-skin",
+    roi=None,
+    zones=None,
+)
+ATMO_RIM_SIDES = ("both", "left", "right")
+ATMO_TOP_DEFAULTS: dict[str, Any] = dict(
+    blend_space="srgb",
+    base_alpha_mode="preserve",
+    occluder_feather=4.0,
+    preview_max_dim=960,
+)
+ATMO_FLUSH_MODES = ("subsurface", "softlight", "multiply", "tint")
+ATMO_CHROMA_GATES = ("none", "warm-skin")
+ATMO_WISP_BLENDS = ("screen", "normal")
+
+
+def _parse_atmo_rgb_color(value: Any, name: str) -> list[int]:
+    """Parse an opaque RGB color for atmosphere layers; reject translucent RGBA colors whose alpha would be ignored."""
+    rgba = parse_rgba_color(value, name)
+    if rgba[3] != 255:
+        raise ValueError(f"{name} must be an opaque RGB color (control intensity via strength/opacity, not color alpha)")
+    return rgba[:3]
+
+
+def _compute_warm_skin_gate(rgb_f: np.ndarray, *, feather: float = 2.5) -> np.ndarray:
+    """Continuous soft matte selecting warm light-to-medium skin-like hues while rejecting cool backgrounds and neutral white fabric."""
+    r, g, b = rgb_f[..., 0], rgb_f[..., 1], rgb_f[..., 2]
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    rg = r - g
+    rb = r - b
+    # Reject dark lineart/shadows, cool/blue areas, overly neutral white/ivory fabric (tiny R-G), and vivid saturated reds/oranges.
+    g_luma = smoothstep(0.18, 0.36, luma) * (1.0 - smoothstep(0.97, 1.00, luma) * 0.4)
+    g_rg = smoothstep(0.018, 0.065, rg) * (1.0 - smoothstep(0.32, 0.48, rg))
+    g_rb = smoothstep(0.030, 0.095, rb) * (1.0 - smoothstep(0.45, 0.65, rb))
+    # Reject strong yellow/ivory cloth where G stays relatively close to R while B drops noticeably.
+    g_not_yellow = 1.0 - smoothstep(0.018, 0.075, (g - b) - 0.65 * np.maximum(0.0, rg))
+    gate = (g_luma * g_rg * g_rb * g_not_yellow).astype(np.float32)
+    if feather > 0.0:
+        gate = blur_working_pixels(gate, feather)
+    return np.clip(gate, 0.0, 1.0)
+
+
+def _validate_atmo_flush(item: Any, idx: int, full_w: int, full_h: int) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(f"flushes[{idx}] must be a JSON object")
+    allowed = ATMO_FLUSH_DEFAULTS.keys() | {"center", "center_frac", "radius", "radius_frac", "label"}
+    unknown = item.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown option(s) in flushes[{idx}]: {', '.join(sorted(unknown))}")
+    f = ATMO_FLUSH_DEFAULTS | item
+    if f.get("center") is not None and f.get("center_frac") is not None:
+        raise ValueError(f"flushes[{idx}]: specify either center or center_frac, not both")
+    if f.get("center") is not None:
+        cx, cy = vector(f["center"], f"flushes[{idx}].center", 2)
+    elif f.get("center_frac") is not None:
+        fx, fy = vector(f["center_frac"], f"flushes[{idx}].center_frac", 2)
+        cx, cy = fx * full_w, fy * full_h
+    else:
+        raise ValueError(f"flushes[{idx}] requires center or center_frac")
+
+    if f.get("radius") is not None and f.get("radius_frac") is not None:
+        raise ValueError(f"flushes[{idx}]: specify either radius or radius_frac, not both")
+    if f.get("radius") is not None:
+        rx, ry = vector(f["radius"], f"flushes[{idx}].radius", 2)
+    elif f.get("radius_frac") is not None:
+        frx, fry = vector(f["radius_frac"], f"flushes[{idx}].radius_frac", 2)
+        rx, ry = frx * full_w, fry * full_h
+    else:
+        raise ValueError(f"flushes[{idx}] requires radius or radius_frac")
+
+    if not (1.0 <= rx <= 8192.0 and 1.0 <= ry <= 8192.0):
+        raise ValueError(f"flushes[{idx}].radius values must be within [1, 8192]")
+    strength = finite_number(f["strength"], f"flushes[{idx}].strength")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError(f"flushes[{idx}].strength must be within [0, 1]")
+    rotate = finite_number(f["rotate"], f"flushes[{idx}].rotate")
+    if not -360.0 <= rotate <= 360.0:
+        raise ValueError(f"flushes[{idx}].rotate must be within [-360, 360]")
+    falloff = finite_number(f["falloff"], f"flushes[{idx}].falloff")
+    if not 0.3 <= falloff <= 8.0:
+        raise ValueError(f"flushes[{idx}].falloff must be within [0.3, 8.0]")
+    hp = finite_number(f["highlight_protect"], f"flushes[{idx}].highlight_protect")
+    lp = finite_number(f["lineart_protect"], f"flushes[{idx}].lineart_protect")
+    if not (0.0 <= hp <= 1.0 and 0.0 <= lp <= 1.0):
+        raise ValueError(f"flushes[{idx}] highlight_protect/lineart_protect must be within [0, 1]")
+    mode = f["mode"]
+    if mode not in ATMO_FLUSH_MODES:
+        raise ValueError(f"flushes[{idx}].mode must be one of {ATMO_FLUSH_MODES}")
+    cg = f["chroma_gate"]
+    if cg not in ATMO_CHROMA_GATES:
+        raise ValueError(f"flushes[{idx}].chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    rgb = _parse_atmo_rgb_color(f["color"], f"flushes[{idx}].color")
+    out = dict(
+        center=[round(cx, 2), round(cy, 2)],
+        radius=[round(rx, 2), round(ry, 2)],
+        rotate=round(rotate, 2),
+        falloff=round(falloff, 3),
+        color=rgb,
+        strength=round(strength, 4),
+        mode=mode,
+        highlight_protect=round(hp, 4),
+        lineart_protect=round(lp, 4),
+        chroma_gate=cg,
+    )
+    if f.get("label") is not None:
+        out["label"] = str(f["label"])
+    return out
+
+
+def _validate_atmo_wisp(item: Any, idx: int, full_w: int, full_h: int) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(f"wisps[{idx}] must be a JSON object")
+    allowed = ATMO_WISP_DEFAULTS.keys() | {"origin", "origin_frac", "label"}
+    unknown = item.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown option(s) in wisps[{idx}]: {', '.join(sorted(unknown))}")
+    w = ATMO_WISP_DEFAULTS | item
+    if w.get("origin") is not None and w.get("origin_frac") is not None:
+        raise ValueError(f"wisps[{idx}]: specify either origin or origin_frac, not both")
+    if w.get("origin") is not None:
+        ox, oy = vector(w["origin"], f"wisps[{idx}].origin", 2)
+    elif w.get("origin_frac") is not None:
+        fx, fy = vector(w["origin_frac"], f"wisps[{idx}].origin_frac", 2)
+        ox, oy = fx * full_w, fy * full_h
+    else:
+        raise ValueError(f"wisps[{idx}] requires origin or origin_frac")
+
+    height = finite_number(w["height"], f"wisps[{idx}].height")
+    width = finite_number(w["width"], f"wisps[{idx}].width")
+    gap = finite_number(w["gap"], f"wisps[{idx}].gap")
+    drift_x = finite_number(w["drift_x"], f"wisps[{idx}].drift_x")
+    opacity = finite_number(w["opacity"], f"wisps[{idx}].opacity")
+    strands = finite_number(w["strands"], f"wisps[{idx}].strands", integer=True)
+    curl = finite_number(w["curl"], f"wisps[{idx}].curl")
+    softness = finite_number(w["softness"], f"wisps[{idx}].softness")
+    turbulence = finite_number(w["turbulence"], f"wisps[{idx}].turbulence")
+    breakup = finite_number(w["breakup"], f"wisps[{idx}].breakup")
+    seed = finite_number(w["seed"], f"wisps[{idx}].seed", integer=True)
+    if not (8.0 <= height <= 8192.0 and 4.0 <= width <= 4096.0):
+        raise ValueError(f"wisps[{idx}] height/width out of range")
+    if not 0.0 <= gap <= 512.0:
+        raise ValueError(f"wisps[{idx}].gap must be within [0, 512]")
+    if not -4096.0 <= drift_x <= 4096.0:
+        raise ValueError(f"wisps[{idx}].drift_x must be within [-4096, 4096]")
+    if not 0.0 <= opacity <= 1.0:
+        raise ValueError(f"wisps[{idx}].opacity must be within [0, 1]")
+    if not 1 <= strands <= 12:
+        raise ValueError(f"wisps[{idx}].strands must be within [1, 12]")
+    if not 0.0 <= curl <= 4.0:
+        raise ValueError(f"wisps[{idx}].curl must be within [0, 4]")
+    if not 0.0 <= softness <= 128.0:
+        raise ValueError(f"wisps[{idx}].softness must be within [0, 128]")
+    if not 0.0 <= turbulence <= 1.0:
+        raise ValueError(f"wisps[{idx}].turbulence must be within [0, 1]")
+    if not 0.0 <= breakup <= 1.0:
+        raise ValueError(f"wisps[{idx}].breakup must be within [0, 1]")
+    blend_mode = w["blend_mode"]
+    if blend_mode not in ATMO_WISP_BLENDS:
+        raise ValueError(f"wisps[{idx}].blend_mode must be one of {ATMO_WISP_BLENDS}")
+    rgb = _parse_atmo_rgb_color(w["color"], f"wisps[{idx}].color")
+    out = dict(
+        origin=[round(ox, 2), round(oy, 2)],
+        height=round(height, 2),
+        width=round(width, 2),
+        gap=round(gap, 2),
+        drift_x=round(drift_x, 2),
+        opacity=round(opacity, 4),
+        color=rgb,
+        strands=strands,
+        curl=round(curl, 3),
+        softness=round(softness, 2),
+        turbulence=round(turbulence, 3),
+        breakup=round(breakup, 3),
+        blend_mode=blend_mode,
+        seed=seed,
+    )
+    if w.get("label") is not None:
+        out["label"] = str(w["label"])
+    return out
+
+
+def _validate_atmo_zones(zones: Any, prefix: str, full_w: int, full_h: int) -> list[dict[str, Any]]:
+    if zones is None:
+        return []
+    if not isinstance(zones, list):
+        raise ValueError(f"{prefix}.zones must be a list of ellipse zone objects")
+    parsed: list[dict[str, Any]] = []
+    for idx, z in enumerate(zones):
+        if not isinstance(z, dict):
+            raise ValueError(f"{prefix}.zones[{idx}] must be a JSON object")
+        allowed = {"center", "center_frac", "radius", "radius_frac", "rotate", "weight"}
+        unknown = z.keys() - allowed
+        if unknown:
+            raise ValueError(f"Unknown option(s) in {prefix}.zones[{idx}]: {', '.join(sorted(unknown))}")
+        if z.get("center") is not None:
+            cx, cy = vector(z["center"], f"{prefix}.zones[{idx}].center", 2)
+        elif z.get("center_frac") is not None:
+            fx, fy = vector(z["center_frac"], f"{prefix}.zones[{idx}].center_frac", 2)
+            cx, cy = fx * full_w, fy * full_h
+        else:
+            raise ValueError(f"{prefix}.zones[{idx}] requires center or center_frac")
+        if z.get("radius") is not None:
+            rx, ry = vector(z["radius"], f"{prefix}.zones[{idx}].radius", 2)
+        elif z.get("radius_frac") is not None:
+            frx, fry = vector(z["radius_frac"], f"{prefix}.zones[{idx}].radius_frac", 2)
+            rx, ry = frx * full_w, fry * full_h
+        else:
+            raise ValueError(f"{prefix}.zones[{idx}] requires radius or radius_frac")
+        if not (2.0 <= rx <= 8192.0 and 2.0 <= ry <= 8192.0):
+            raise ValueError(f"{prefix}.zones[{idx}].radius out of range")
+        rot = finite_number(z.get("rotate", 0.0), f"{prefix}.zones[{idx}].rotate")
+        wt = finite_number(z.get("weight", 1.0), f"{prefix}.zones[{idx}].weight")
+        if not -360.0 <= rot <= 360.0 or not 0.0 <= wt <= 1.0:
+            raise ValueError(f"{prefix}.zones[{idx}] rotate/weight out of range")
+        parsed.append(dict(center=[round(cx, 2), round(cy, 2)], radius=[round(rx, 2), round(ry, 2)], rotate=round(rot, 2), weight=round(wt, 4)))
+    return parsed
+
+
+def _build_zones_mask(zones: list[dict[str, Any]], shape_hw: tuple[int, int]) -> np.ndarray:
+    full_h, full_w = shape_hw
+    if not zones:
+        return np.ones((full_h, full_w), dtype=np.float32)
+    out = np.zeros((full_h, full_w), dtype=np.float32)
+    for z in zones:
+        cx, cy = z["center"]
+        rx, ry = z["radius"]
+        th = math.radians(z["rotate"])
+        ct, st = math.cos(th), math.sin(th)
+        ext = max(rx, ry) * 1.05 + 2.0
+        bx0, by0 = max(0, int(math.floor(cx - ext))), max(0, int(math.floor(cy - ext)))
+        bx1, by1 = min(full_w, int(math.ceil(cx + ext))), min(full_h, int(math.ceil(cy + ext)))
+        if bx0 >= bx1 or by0 >= by1:
+            continue
+        yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+        dx, dy = xx - cx, yy - cy
+        ux = (dx * ct + dy * st) / rx
+        uy = (-dx * st + dy * ct) / ry
+        r = np.sqrt(np.clip(ux * ux + uy * uy, 0.0, 2.0))
+        w = (1.0 - smoothstep(0.55, 1.0, r)) * float(z["weight"])
+        out[by0:by1, bx0:bx1] = np.maximum(out[by0:by1, bx0:bx1], w)
+    return out
+
+
+def _validate_atmo_terminator(item: Any, full_w: int, full_h: int) -> dict[str, Any]:
+    if item is None:
+        t = dict(ATMO_TERMINATOR_DEFAULTS)
+        t["color"] = _parse_atmo_rgb_color(t["color"], "terminator.color")
+        t["zones"] = []
+        return t
+    if not isinstance(item, dict):
+        raise ValueError("terminator must be a JSON object")
+    unknown = item.keys() - ATMO_TERMINATOR_DEFAULTS.keys()
+    if unknown:
+        raise ValueError(f"Unknown terminator option(s): {', '.join(sorted(unknown))}")
+    t = ATMO_TERMINATOR_DEFAULTS | item
+    strength = finite_number(t["strength"], "terminator.strength")
+    sigma = finite_number(t["sigma"], "terminator.sigma")
+    gain = finite_number(t["gain"], "terminator.gain")
+    hp = finite_number(t["highlight_protect"], "terminator.highlight_protect")
+    lp = finite_number(t["lineart_protect"], "terminator.lineart_protect")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError("terminator.strength must be within [0, 1]")
+    if not 2.0 <= sigma <= 128.0:
+        raise ValueError("terminator.sigma must be within [2, 128]")
+    if not 0.5 <= gain <= 24.0:
+        raise ValueError("terminator.gain must be within [0.5, 24]")
+    if not (0.0 <= hp <= 1.0 and 0.0 <= lp <= 1.0):
+        raise ValueError("terminator protect parameters must be within [0, 1]")
+    if t["chroma_gate"] not in ATMO_CHROMA_GATES:
+        raise ValueError(f"terminator.chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    roi = t.get("roi")
+    if roi is not None:
+        roi = vector(roi, "terminator.roi", 4, integer=True)
+        if not (0 <= roi[0] < roi[2] <= full_w and 0 <= roi[1] < roi[3] <= full_h):
+            raise ValueError(f"terminator.roi {roi} must be within {full_w} x {full_h}")
+    return dict(
+        strength=round(strength, 4),
+        sigma=round(sigma, 2),
+        gain=round(gain, 3),
+        color=_parse_atmo_rgb_color(t["color"], "terminator.color"),
+        highlight_protect=round(hp, 4),
+        lineart_protect=round(lp, 4),
+        chroma_gate=t["chroma_gate"],
+        roi=roi,
+        zones=_validate_atmo_zones(t.get("zones"), "terminator", full_w, full_h),
+    )
+
+
+def _validate_atmo_wetness(item: Any, full_w: int, full_h: int) -> dict[str, Any]:
+    if item is None:
+        w = dict(ATMO_WETNESS_DEFAULTS)
+        w["spec_color"] = _parse_atmo_rgb_color(w["spec_color"], "wetness.spec_color")
+        w["zones"] = []
+        return w
+    if not isinstance(item, dict):
+        raise ValueError("wetness must be a JSON object")
+    unknown = item.keys() - ATMO_WETNESS_DEFAULTS.keys()
+    if unknown:
+        raise ValueError(f"Unknown wetness option(s): {', '.join(sorted(unknown))}")
+    w = ATMO_WETNESS_DEFAULTS | item
+    darken = finite_number(w["darken"], "wetness.darken")
+    sat_boost = finite_number(w["sat_boost"], "wetness.sat_boost")
+    spec_boost = finite_number(w["spec_boost"], "wetness.spec_boost")
+    spec_th = finite_number(w["spec_threshold"], "wetness.spec_threshold")
+    spec_sh = finite_number(w["spec_sharpness"], "wetness.spec_sharpness")
+    lp = finite_number(w["lineart_protect"], "wetness.lineart_protect")
+    if not 0.0 <= darken <= 0.35:
+        raise ValueError("wetness.darken must be within [0, 0.35]")
+    if not 0.0 <= sat_boost <= 0.60:
+        raise ValueError("wetness.sat_boost must be within [0, 0.60]")
+    if not 0.0 <= spec_boost <= 1.0:
+        raise ValueError("wetness.spec_boost must be within [0, 1]")
+    if not 0.50 <= spec_th <= 0.98:
+        raise ValueError("wetness.spec_threshold must be within [0.50, 0.98]")
+    if not 1.0 <= spec_sh <= 12.0:
+        raise ValueError("wetness.spec_sharpness must be within [1, 12]")
+    if not 0.0 <= lp <= 1.0:
+        raise ValueError("wetness.lineart_protect must be within [0, 1]")
+    if w["chroma_gate"] not in ATMO_CHROMA_GATES:
+        raise ValueError(f"wetness.chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    roi = w.get("roi")
+    if roi is not None:
+        roi = vector(roi, "wetness.roi", 4, integer=True)
+        if not (0 <= roi[0] < roi[2] <= full_w and 0 <= roi[1] < roi[3] <= full_h):
+            raise ValueError(f"wetness.roi {roi} must be within {full_w} x {full_h}")
+    return dict(
+        darken=round(darken, 4),
+        sat_boost=round(sat_boost, 4),
+        spec_boost=round(spec_boost, 4),
+        spec_threshold=round(spec_th, 4),
+        spec_sharpness=round(spec_sh, 3),
+        spec_color=_parse_atmo_rgb_color(w["spec_color"], "wetness.spec_color"),
+        lineart_protect=round(lp, 4),
+        chroma_gate=w["chroma_gate"],
+        roi=roi,
+        zones=_validate_atmo_zones(w.get("zones"), "wetness", full_w, full_h),
+    )
+
+
+def _validate_atmo_haze(item: Any, full_w: int, full_h: int) -> dict[str, Any]:
+    if item is None:
+        h = dict(ATMO_HAZE_DEFAULTS)
+        h["color"] = _parse_atmo_rgb_color(h["color"], "ambient_haze.color")
+        return h
+    if not isinstance(item, dict):
+        raise ValueError("ambient_haze must be a JSON object")
+    unknown = item.keys() - ATMO_HAZE_DEFAULTS.keys()
+    if unknown:
+        raise ValueError(f"Unknown ambient_haze option(s): {', '.join(sorted(unknown))}")
+    h = ATMO_HAZE_DEFAULTS | item
+    strength = finite_number(h["strength"], "ambient_haze.strength")
+    max_luma = finite_number(h["max_luma"], "ambient_haze.max_luma")
+    luma_feather = finite_number(h["luma_feather"], "ambient_haze.luma_feather")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError("ambient_haze.strength must be within [0, 1]")
+    if not 0.05 <= max_luma <= 1.0:
+        raise ValueError("ambient_haze.max_luma must be within [0.05, 1]")
+    if not 0.01 <= luma_feather <= 0.6:
+        raise ValueError("ambient_haze.luma_feather must be within [0.01, 0.6]")
+    roi = h.get("roi")
+    if roi is not None:
+        roi = vector(roi, "ambient_haze.roi", 4, integer=True)
+        if not (0 <= roi[0] < roi[2] <= full_w and 0 <= roi[1] < roi[3] <= full_h):
+            raise ValueError(f"ambient_haze.roi {roi} must be within {full_w} x {full_h}")
+    return dict(
+        strength=round(strength, 4),
+        color=_parse_atmo_rgb_color(h["color"], "ambient_haze.color"),
+        max_luma=round(max_luma, 4),
+        luma_feather=round(luma_feather, 4),
+        roi=roi,
+    )
+
+
+def _validate_atmo_bloom(item: Any, full_w: int, full_h: int) -> dict[str, Any]:
+    if item is None:
+        b = dict(ATMO_BLOOM_DEFAULTS)
+        b["color"] = _parse_atmo_rgb_color(b["color"], "bloom.color")
+        return b
+    if not isinstance(item, dict):
+        raise ValueError("bloom must be a JSON object")
+    unknown = item.keys() - ATMO_BLOOM_DEFAULTS.keys()
+    if unknown:
+        raise ValueError(f"Unknown bloom option(s): {', '.join(sorted(unknown))}")
+    b = ATMO_BLOOM_DEFAULTS | item
+    strength = finite_number(b["strength"], "bloom.strength")
+    radius = finite_number(b["radius"], "bloom.radius")
+    threshold = finite_number(b["threshold"], "bloom.threshold")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError("bloom.strength must be within [0, 1]")
+    if not 1.0 <= radius <= 256.0:
+        raise ValueError("bloom.radius must be within [1, 256]")
+    if not 0.0 <= threshold <= 0.99:
+        raise ValueError("bloom.threshold must be within [0, 0.99]")
+    cg = b["chroma_gate"]
+    if cg not in ATMO_CHROMA_GATES:
+        raise ValueError(f"bloom.chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    roi = b.get("roi")
+    if roi is not None:
+        roi = vector(roi, "bloom.roi", 4, integer=True)
+        x0, y0, x1, y1 = roi
+        if not (0 <= x0 < x1 <= full_w and 0 <= y0 < y1 <= full_h):
+            raise ValueError(f"bloom.roi {roi} must be within {full_w} x {full_h}")
+    return dict(
+        strength=round(strength, 4),
+        radius=round(radius, 2),
+        threshold=round(threshold, 4),
+        color=_parse_atmo_rgb_color(b["color"], "bloom.color"),
+        chroma_gate=cg,
+        roi=roi,
+    )
+
+
+def _render_wisp_density(wisp: dict[str, Any], shape_hw: tuple[int, int]) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
+    """Generate a deterministic, organic rising vapor wisp density map in a tight local window."""
+    full_h, full_w = shape_hw
+    ox, oy = wisp["origin"]
+    gap = float(wisp.get("gap", 0.0))
+    oy_start = oy - gap
+    h_span = float(wisp["height"])
+    w_span = float(wisp["width"])
+    drift = float(wisp["drift_x"])
+    soft = float(wisp["softness"])
+    curl = float(wisp["curl"])
+    pad = math.ceil(soft * 3.0 + w_span * 0.75 + abs(drift) * 0.15 + 16.0)
+
+    x_min = min(ox, ox + drift) - w_span * (1.2 + 0.35 * curl) - pad
+    x_max = max(ox, ox + drift) + w_span * (1.2 + 0.35 * curl) + pad
+    y_min = oy_start - h_span - pad
+    y_max = oy_start + pad
+    bx0, by0 = max(0, int(math.floor(x_min))), max(0, int(math.floor(y_min)))
+    bx1, by1 = min(full_w, int(math.ceil(x_max))), min(full_h, int(math.ceil(y_max)))
+    if bx0 >= bx1 or by0 >= by1:
+        return np.zeros((0, 0), dtype=np.float32), None
+
+    lh, lw = by1 - by0, bx1 - bx0
+    yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+    t = (oy_start - yy) / max(1.0, h_span)
+    in_v = (t >= 0.0) & (t <= 1.0)
+    t_cl = np.clip(t, 0.0, 1.0)
+
+    # Smooth vertical condensation after surface gap, clear mid puff, graceful fade at top.
+    env_v = (
+        smoothstep(0.0, 0.18, t_cl)
+        * (1.0 - smoothstep(0.58, 1.0, t_cl))
+        * np.power(np.maximum(0.0, np.sin(math.pi * np.power(t_cl, 0.78))), 0.85)
+    )
+    env_v = np.where(in_v, env_v, 0.0).astype(np.float32)
+
+    rng = np.random.default_rng(int(wisp["seed"]) & 0xFFFFFFFF)
+    strands = int(wisp["strands"])
+    density = np.zeros((lh, lw), dtype=np.float32)
+    for k in range(strands):
+        frac = (k / max(1, strands - 1) - 0.5) if strands > 1 else 0.0
+        base_off = frac * w_span * 0.55 + float(rng.uniform(-0.14, 0.14)) * w_span
+        f1 = float(rng.uniform(1.1, 2.4)) * math.pi
+        p1 = float(rng.uniform(0.0, 2.0 * math.pi))
+        f2 = float(rng.uniform(2.5, 4.9)) * math.pi
+        p2 = float(rng.uniform(0.0, 2.0 * math.pi))
+        amp = w_span * (0.16 + 0.18 * curl) * (0.35 + 0.65 * t_cl)
+        wave = amp * (np.sin(f1 * t_cl + p1) + 0.45 * np.sin(f2 * t_cl + p2))
+        cx_t = ox + base_off * (0.45 + 0.90 * t_cl) + drift * np.power(t_cl, 1.25) + wave
+        sigma_x = np.maximum(2.5, w_span * float(rng.uniform(0.11, 0.24)) * (0.55 + 1.15 * t_cl))
+        dx = (xx - cx_t) / sigma_x
+        ribbon = np.exp(-0.5 * dx * dx) * float(rng.uniform(0.60, 1.0))
+        density += ribbon * env_v
+
+    density = np.nan_to_num(density, nan=0.0, posinf=0.0, neginf=0.0)
+    pos = density[density > 1e-4]
+    if pos.size > 0:
+        density /= float(np.percentile(pos, 97) + 1e-6)
+        density = np.clip(density, 0.0, 1.0)
+    else:
+        density.fill(0.0)
+
+    turb = float(wisp["turbulence"])
+    breakup = float(wisp.get("breakup", 0.35))
+    if (turb > 0.0 or breakup > 0.0) and lh >= 4 and lw >= 4:
+        gh = max(4, min(28, int(round(lh / max(12.0, w_span * 0.28)))))
+        gw = max(4, min(28, int(round(lw / max(12.0, w_span * 0.28)))))
+        grid1 = rng.uniform(0.10, 1.0, size=(gh, gw)).astype(np.float32)
+        grid2 = rng.uniform(0.15, 1.0, size=(max(4, gh * 2), max(4, gw * 2))).astype(np.float32)
+        n1 = np.asarray(Image.fromarray(grid1, mode="F").resize((lw, lh), Image.Resampling.BICUBIC), dtype=np.float32)
+        n2 = np.asarray(Image.fromarray(grid2, mode="F").resize((lw, lh), Image.Resampling.BICUBIC), dtype=np.float32)
+        noise = np.clip(0.62 * n1 + 0.38 * n2, 0.0, 1.0)
+        if turb > 0.0:
+            density = density * ((1.0 - turb) + turb * (0.30 + 1.00 * noise))
+        if breakup > 0.0:
+            # Carve organic gaps (mimicking textured eraser breakup) so vapor reads as drifting wisps, not uniform stripes.
+            gap_grid = rng.uniform(0.0, 1.0, size=(max(4, gh), max(4, gw))).astype(np.float32)
+            gap_field = np.asarray(Image.fromarray(gap_grid, mode="F").resize((lw, lh), Image.Resampling.BICUBIC), dtype=np.float32)
+            carve = smoothstep(0.15 * breakup, 0.68 * breakup + 0.15, gap_field)
+            density = density * ((1.0 - breakup) + breakup * carve)
+
+    if soft > 0.0:
+        density = blur_working_pixels(density, soft)
+
+    # Hard-zero microscopic feather tails so outside-mask lossless audit stays exact.
+    density = np.where(density >= (1.0 / 510.0), np.clip(density, 0.0, 1.0), 0.0).astype(np.float32)
+    return density, (bx0, by0, bx1, by1)
+
+
+def _validate_atmo_gloss(item: Any, idx: int, full_w: int, full_h: int) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(f"gloss[{idx}] must be a JSON object")
+    allowed = ATMO_GLOSS_DEFAULTS.keys() | {"points", "points_frac", "label"}
+    unknown = item.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown option(s) in gloss[{idx}]: {', '.join(sorted(unknown))}")
+    g = ATMO_GLOSS_DEFAULTS | item
+    if g.get("points") is not None and g.get("points_frac") is not None:
+        raise ValueError(f"gloss[{idx}]: specify either points or points_frac, not both")
+    if g.get("points") is not None:
+        raw_pts = g["points"]
+        if not isinstance(raw_pts, (list, tuple)) or not (2 <= len(raw_pts) <= 24):
+            raise ValueError(f"gloss[{idx}].points must have between 2 and 24 [x, y] points")
+        pts = [[round(v[0], 2), round(v[1], 2)] for v in (vector(pt, f"gloss[{idx}].points", 2) for pt in raw_pts)]
+    elif g.get("points_frac") is not None:
+        raw_pts = g["points_frac"]
+        if not isinstance(raw_pts, (list, tuple)) or not (2 <= len(raw_pts) <= 24):
+            raise ValueError(f"gloss[{idx}].points_frac must have between 2 and 24 [fx, fy] points")
+        pts = [[round(v[0] * full_w, 2), round(v[1] * full_h, 2)] for v in (vector(pt, f"gloss[{idx}].points_frac", 2) for pt in raw_pts)]
+    else:
+        raise ValueError(f"gloss[{idx}] requires points or points_frac")
+    width = finite_number(g["width"], f"gloss[{idx}].width")
+    opacity = finite_number(g["opacity"], f"gloss[{idx}].opacity")
+    sharpness = finite_number(g["sharpness"], f"gloss[{idx}].sharpness")
+    asymmetry = finite_number(g["asymmetry"], f"gloss[{idx}].asymmetry")
+    taper = finite_number(g["taper"], f"gloss[{idx}].taper")
+    breakup = finite_number(g["breakup"], f"gloss[{idx}].breakup")
+    contrast_dip = finite_number(g["contrast_dip"], f"gloss[{idx}].contrast_dip")
+    lp = finite_number(g["lineart_protect"], f"gloss[{idx}].lineart_protect")
+    seed = finite_number(g["seed"], f"gloss[{idx}].seed", integer=True)
+    if not 1.5 <= width <= 256.0:
+        raise ValueError(f"gloss[{idx}].width must be within [1.5, 256]")
+    if not 0.0 <= opacity <= 1.0:
+        raise ValueError(f"gloss[{idx}].opacity must be within [0, 1]")
+    if not 0.4 <= sharpness <= 10.0:
+        raise ValueError(f"gloss[{idx}].sharpness must be within [0.4, 10]")
+    if not -1.0 <= asymmetry <= 1.0:
+        raise ValueError(f"gloss[{idx}].asymmetry must be within [-1, 1]")
+    if not 0.0 <= taper <= 1.0 or not 0.0 <= breakup <= 1.0:
+        raise ValueError(f"gloss[{idx}] taper/breakup must be within [0, 1]")
+    if not 0.0 <= contrast_dip <= 0.30:
+        raise ValueError(f"gloss[{idx}].contrast_dip must be within [0, 0.30]")
+    if not 0.0 <= lp <= 1.0:
+        raise ValueError(f"gloss[{idx}].lineart_protect must be within [0, 1]")
+    if g["chroma_gate"] not in ATMO_CHROMA_GATES:
+        raise ValueError(f"gloss[{idx}].chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    out = dict(
+        points=pts,
+        width=round(width, 2),
+        opacity=round(opacity, 4),
+        color=_parse_atmo_rgb_color(g["color"], f"gloss[{idx}].color"),
+        sharpness=round(sharpness, 3),
+        asymmetry=round(asymmetry, 3),
+        taper=round(taper, 3),
+        breakup=round(breakup, 3),
+        contrast_dip=round(contrast_dip, 4),
+        lineart_protect=round(lp, 4),
+        chroma_gate=g["chroma_gate"],
+        seed=seed,
+    )
+    if g.get("label") is not None:
+        out["label"] = str(g["label"])
+    return out
+
+
+def _validate_atmo_droplet(item: Any, idx: int, full_w: int, full_h: int) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(f"droplets[{idx}] must be a JSON object")
+    allowed = ATMO_DROPLET_DEFAULTS.keys() | {"center", "center_frac", "label"}
+    unknown = item.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown option(s) in droplets[{idx}]: {', '.join(sorted(unknown))}")
+    d = ATMO_DROPLET_DEFAULTS | item
+    if d.get("center") is not None and d.get("center_frac") is not None:
+        raise ValueError(f"droplets[{idx}]: specify either center or center_frac, not both")
+    if d.get("center") is not None:
+        cx, cy = vector(d["center"], f"droplets[{idx}].center", 2)
+    elif d.get("center_frac") is not None:
+        fx, fy = vector(d["center_frac"], f"droplets[{idx}].center_frac", 2)
+        cx, cy = fx * full_w, fy * full_h
+    else:
+        raise ValueError(f"droplets[{idx}] requires center or center_frac")
+    rx, ry = vector(d["radius"], f"droplets[{idx}].radius", 2)
+    if not (1.2 <= rx <= 64.0 and 1.2 <= ry <= 96.0):
+        raise ValueError(f"droplets[{idx}].radius out of range")
+    rotate = finite_number(d["rotate"], f"droplets[{idx}].rotate")
+    opacity = finite_number(d["opacity"], f"droplets[{idx}].opacity")
+    sh = finite_number(d["shadow_strength"], f"droplets[{idx}].shadow_strength")
+    hi = finite_number(d["highlight_strength"], f"droplets[{idx}].highlight_strength")
+    tl = finite_number(d["trail_length"], f"droplets[{idx}].trail_length")
+    td = finite_number(d["trail_drift"], f"droplets[{idx}].trail_drift")
+    la = finite_number(d["light_angle"], f"droplets[{idx}].light_angle")
+    lp = finite_number(d["lineart_protect"], f"droplets[{idx}].lineart_protect")
+    if not -360.0 <= rotate <= 360.0 or not -360.0 <= la <= 360.0:
+        raise ValueError(f"droplets[{idx}] angle out of range")
+    if not (0.0 <= opacity <= 1.0 and 0.0 <= sh <= 1.0 and 0.0 <= hi <= 1.0 and 0.0 <= lp <= 1.0):
+        raise ValueError(f"droplets[{idx}] strength/opacity must be within [0, 1]")
+    if not 0.0 <= tl <= 512.0 or not -256.0 <= td <= 256.0:
+        raise ValueError(f"droplets[{idx}] trail_length/trail_drift out of range")
+    if d["chroma_gate"] not in ATMO_CHROMA_GATES:
+        raise ValueError(f"droplets[{idx}].chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    out = dict(
+        center=[round(cx, 2), round(cy, 2)],
+        radius=[round(rx, 2), round(ry, 2)],
+        rotate=round(rotate, 2),
+        opacity=round(opacity, 4),
+        shadow_strength=round(sh, 4),
+        highlight_strength=round(hi, 4),
+        trail_length=round(tl, 2),
+        trail_drift=round(td, 2),
+        light_angle=round(la, 2),
+        lineart_protect=round(lp, 4),
+        chroma_gate=d["chroma_gate"],
+    )
+    if d.get("label") is not None:
+        out["label"] = str(d["label"])
+    return out
+
+
+def _validate_atmo_rim(item: Any, full_w: int, full_h: int) -> dict[str, Any]:
+    if item is None:
+        r = dict(ATMO_RIM_DEFAULTS)
+        r["color"] = _parse_atmo_rgb_color(r["color"], "rim.color")
+        r["zones"] = []
+        return r
+    if not isinstance(item, dict):
+        raise ValueError("rim must be a JSON object")
+    unknown = item.keys() - ATMO_RIM_DEFAULTS.keys()
+    if unknown:
+        raise ValueError(f"Unknown rim option(s): {', '.join(sorted(unknown))}")
+    r = ATMO_RIM_DEFAULTS | item
+    strength = finite_number(r["strength"], "rim.strength")
+    sigma = finite_number(r["sigma"], "rim.sigma")
+    gain = finite_number(r["gain"], "rim.gain")
+    lp = finite_number(r["lineart_protect"], "rim.lineart_protect")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError("rim.strength must be within [0, 1]")
+    if not 1.5 <= sigma <= 48.0 or not 0.5 <= gain <= 24.0:
+        raise ValueError("rim sigma/gain out of range")
+    if not 0.0 <= lp <= 1.0:
+        raise ValueError("rim.lineart_protect must be within [0, 1]")
+    if r["side"] not in ATMO_RIM_SIDES:
+        raise ValueError(f"rim.side must be one of {ATMO_RIM_SIDES}")
+    if r["chroma_gate"] not in ATMO_CHROMA_GATES:
+        raise ValueError(f"rim.chroma_gate must be one of {ATMO_CHROMA_GATES}")
+    roi = r.get("roi")
+    if roi is not None:
+        roi = vector(roi, "rim.roi", 4, integer=True)
+        if not (0 <= roi[0] < roi[2] <= full_w and 0 <= roi[1] < roi[3] <= full_h):
+            raise ValueError(f"rim.roi {roi} must be within {full_w} x {full_h}")
+    return dict(
+        strength=round(strength, 4),
+        color=_parse_atmo_rgb_color(r["color"], "rim.color"),
+        sigma=round(sigma, 2),
+        gain=round(gain, 3),
+        side=r["side"],
+        lineart_protect=round(lp, 4),
+        chroma_gate=r["chroma_gate"],
+        roi=roi,
+        zones=_validate_atmo_zones(r.get("zones"), "rim", full_w, full_h),
+    )
+
+
+def _sample_catmull_rom(points: list[list[float]], step_px: float = 4.0) -> np.ndarray:
+    """Sample a smooth Catmull-Rom curve through >=2 control points."""
+    pts = np.asarray(points, dtype=np.float32)
+    if len(pts) == 2:
+        dist = float(np.linalg.norm(pts[1] - pts[0]))
+        n = max(4, min(64, int(math.ceil(dist / max(1.5, step_px)))))
+        ts = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+        return pts[0] * (1.0 - ts) + pts[1] * ts
+    ext = np.vstack([2.0 * pts[0] - pts[1], pts, 2.0 * pts[-1] - pts[-2]])
+    out_segs: list[np.ndarray] = []
+    for i in range(len(pts) - 1):
+        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        seg_len = float(np.linalg.norm(p2 - p1))
+        n = max(3, min(32, int(math.ceil(seg_len / max(1.5, step_px)))))
+        t = np.linspace(0.0, 1.0, n, endpoint=(i == len(pts) - 2), dtype=np.float32)[:, None]
+        t2, t3 = t * t, t * t * t
+        seg = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+        )
+        out_segs.append(seg)
+    return np.vstack(out_segs)
+
+
+def _render_gloss_stroke(
+    gloss: dict[str, Any],
+    shape_hw: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int] | None]:
+    """Render an asymmetric, organically broken specular highlight ribbon and optional surround contrast collar."""
+    full_h, full_w = shape_hw
+    curve = _sample_catmull_rom(gloss["points"], step_px=5.0)
+    w_peak = float(gloss["width"])
+    pad = int(math.ceil(w_peak * 2.8 + 10.0))
+    bx0 = max(0, int(math.floor(float(curve[:, 0].min()) - pad)))
+    by0 = max(0, int(math.floor(float(curve[:, 1].min()) - pad)))
+    bx1 = min(full_w, int(math.ceil(float(curve[:, 0].max()) + pad)))
+    by1 = min(full_h, int(math.ceil(float(curve[:, 1].max()) + pad)))
+    if bx0 >= bx1 or by0 >= by1:
+        z = np.zeros((0, 0), dtype=np.float32)
+        return z, z, None
+
+    seg_lens = np.linalg.norm(np.diff(curve, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)]).astype(np.float32)
+    total_len = max(1e-4, float(cum[-1]))
+    u_nodes = cum / total_len
+
+    lh, lw = by1 - by0, bx1 - bx0
+    yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+    best_d2 = np.full((lh, lw), 1e18, dtype=np.float32)
+    best_signed = np.zeros((lh, lw), dtype=np.float32)
+    best_u = np.zeros((lh, lw), dtype=np.float32)
+
+    for i in range(len(curve) - 1):
+        ax, ay = float(curve[i, 0]), float(curve[i, 1])
+        bx, by = float(curve[i + 1, 0]), float(curve[i + 1, 1])
+        vx, vy = bx - ax, by - ay
+        v2 = vx * vx + vy * vy
+        if v2 < 1e-6:
+            continue
+        inv_v = 1.0 / math.sqrt(v2)
+        tx, ty = vx * inv_v, vy * inv_v
+        nx, ny = -ty, tx
+        dx, dy = xx - ax, yy - ay
+        proj = np.clip((dx * vx + dy * vy) / v2, 0.0, 1.0)
+        px, py = ax + proj * vx, ay + proj * vy
+        rx, ry = xx - px, yy - py
+        d2 = rx * rx + ry * ry
+        better = d2 < best_d2
+        if np.any(better):
+            best_d2 = np.where(better, d2, best_d2)
+            signed = rx * nx + ry * ny
+            best_signed = np.where(better, signed, best_signed)
+            u_seg = float(u_nodes[i]) + proj * float(u_nodes[i + 1] - u_nodes[i])
+            best_u = np.where(better, u_seg, best_u)
+
+    dist = np.sqrt(np.maximum(0.0, best_d2))
+    taper = float(gloss["taper"])
+    brk = float(gloss["breakup"])
+    asym = float(gloss["asymmetry"])
+    sharp = float(gloss["sharpness"])
+
+    t_edge = 0.04 + 0.30 * taper
+    env_u = smoothstep(0.0, t_edge, best_u) * (1.0 - smoothstep(1.0 - t_edge, 1.0, best_u))
+    rng = np.random.default_rng(int(gloss["seed"]) & 0xFFFFFFFF)
+    p1, p2, p3, p4 = [float(rng.uniform(0.0, 2.0 * math.pi)) for _ in range(4)]
+    w_mod = np.clip(
+        1.0 + brk * (0.34 * np.sin(best_u * math.pi * 3.4 + p1) + 0.22 * np.sin(best_u * math.pi * 6.9 + p2)),
+        0.35,
+        1.55,
+    )
+    # Organic gap modulation along the highlight ribbon so it reads as painted liquid gloss, not a plastic strip.
+    gap_wave = 0.5 + 0.5 * np.sin(best_u * math.pi * 4.6 + p3) * np.cos(best_u * math.pi * 8.3 + p4)
+    brk_w = smoothstep(0.0, 0.42, 1.0 - brk * 0.92 * gap_wave)
+
+    w_pos = np.maximum(1.2, w_peak * w_mod * (1.0 - 0.48 * asym))
+    w_neg = np.maximum(1.2, w_peak * w_mod * (1.0 + 0.52 * asym))
+    half_w = np.where(best_signed >= 0.0, w_pos, w_neg)
+    nd = dist / half_w
+    edge_lo = float(np.clip(1.0 - 1.15 / max(0.5, sharp), 0.0, 0.88))
+    core = (1.0 - smoothstep(edge_lo, 1.0, nd)) * env_u * brk_w
+    # Slight feather (0.9px) for anti-aliased liquid contour while keeping crisp specular feel.
+    core = blur_working_pixels(core.astype(np.float32), 0.9)
+    core = np.where(core >= (1.0 / 510.0), np.clip(core, 0.0, 1.0), 0.0).astype(np.float32)
+
+    collar = np.zeros_like(core)
+    if float(gloss["contrast_dip"]) > 0.0:
+        collar = (1.0 - smoothstep(0.65, 2.4, nd)) * (1.0 - np.clip(core * 1.4, 0.0, 1.0)) * env_u
+        collar = blur_working_pixels(collar.astype(np.float32), 2.5)
+        collar = np.where(collar >= (1.0 / 510.0), np.clip(collar, 0.0, 1.0), 0.0).astype(np.float32)
+    return core, collar, (bx0, by0, bx1, by1)
+
+
+def _render_droplet_patch(
+    drop: dict[str, Any],
+    shape_hw: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int] | None]:
+    """Render optical lens droplet maps: (shadow_w, spec_w, caustic_w, bbox)."""
+    full_h, full_w = shape_hw
+    cx, cy = float(drop["center"][0]), float(drop["center"][1])
+    rx, ry = float(drop["radius"][0]), float(drop["radius"][1])
+    tl = float(drop["trail_length"])
+    td = float(drop["trail_drift"])
+    pad = int(math.ceil(max(rx, ry) * 2.4 + 6.0))
+    x_min = min(cx, cx + td) - pad
+    x_max = max(cx, cx + td) + pad
+    y_min = cy - tl - pad
+    y_max = cy + pad
+    bx0, by0 = max(0, int(math.floor(x_min))), max(0, int(math.floor(y_min)))
+    bx1, by1 = min(full_w, int(math.ceil(x_max))), min(full_h, int(math.ceil(y_max)))
+    if bx0 >= bx1 or by0 >= by1:
+        z = np.zeros((0, 0), dtype=np.float32)
+        return z, z, z, None
+
+    yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+    th = math.radians(float(drop["rotate"]))
+    ct, st = math.cos(th), math.sin(th)
+    dx, dy = xx - cx, yy - cy
+    lx_u = (dx * ct + dy * st) / rx
+    ly_u = (-dx * st + dy * ct) / ry
+
+    # Teardrop contour: slightly narrower toward top, rounded fuller base.
+    tear_w = np.maximum(0.45, 1.0 - 0.18 * np.clip(-ly_u, 0.0, 1.2))
+    r_drop = np.sqrt((lx_u / tear_w) ** 2 + ly_u * ly_u)
+    inside = 1.0 - smoothstep(0.84, 1.04, r_drop)
+
+    la = math.radians(float(drop["light_angle"]))
+    ldx, ldy = math.cos(la), math.sin(la)
+    # 1. Cast drop shadow shifted away from light source + upper-inner lens-inversion dark rim.
+    s_dx = lx_u + 0.30 * ldx
+    s_dy = ly_u + 0.36 * ldy
+    r_sh = np.sqrt((s_dx / np.maximum(0.5, tear_w)) ** 2 + s_dy * s_dy)
+    cast_sh = (1.0 - smoothstep(0.60, 1.22, r_sh)) * (1.0 - 0.72 * inside)
+    dot_l = (lx_u * ldx + ly_u * ldy) / np.maximum(0.25, r_drop)
+    inner_dark = inside * smoothstep(0.15, 0.78, dot_l) * smoothstep(0.45, 0.92, r_drop) * 0.65
+    rim_dark = inside * smoothstep(0.74, 0.98, r_drop) * 0.42
+    shadow_w = np.clip(cast_sh * 0.90 + inner_dark + rim_dark, 0.0, 1.0) * float(drop["shadow_strength"])
+
+    # 2. Crisp specular pinpoint on light-facing upper dome.
+    hx, hy = lx_u - 0.36 * ldx, ly_u - 0.36 * ldy
+    r_hi = np.sqrt(hx * hx + hy * hy)
+    spec_dot = (1.0 - smoothstep(0.10, 0.36, r_hi)) * inside * float(drop["highlight_strength"])
+
+    # 3. Warm refracted caustic bounce arc inside opposite lower rim.
+    caustic = (
+        inside
+        * smoothstep(0.18, 0.82, -dot_l)
+        * smoothstep(0.28, 0.72, r_drop)
+        * (1.0 - smoothstep(0.82, 0.98, r_drop))
+        * float(drop["highlight_strength"])
+        * 0.58
+    )
+
+    # 4. Optional gravity trickle trail running upward from droplet crown.
+    if tl > 2.0:
+        y_top = cy - ry * 0.65
+        t_tr = (y_top - yy) / max(1.0, tl)
+        in_tr = (t_tr >= 0.0) & (t_tr <= 1.0)
+        t_cl = np.clip(t_tr, 0.0, 1.0)
+        x_tr = cx + td * np.power(t_cl, 1.15) + math.sin(cx * 0.07) * 2.2 * np.sin(t_cl * math.pi * 2.0)
+        w_tr = np.maximum(1.0, rx * 0.44 * (1.0 - 0.58 * t_cl))
+        d_tr = np.abs(xx - x_tr) / w_tr
+        tr_env = np.where(in_tr, (1.0 - smoothstep(0.65, 1.0, t_cl)) * smoothstep(0.0, 0.08, t_cl), 0.0)
+        tr_spec = np.where(in_tr, (1.0 - smoothstep(0.15, 0.85, np.abs(xx - (x_tr + 0.35 * ldx)) / np.maximum(0.8, w_tr * 0.55))) * tr_env, 0.0)
+        tr_sh = np.where(in_tr, (1.0 - smoothstep(0.40, 1.25, d_tr)) * (1.0 - 0.6 * tr_spec) * tr_env, 0.0)
+        spec_dot = np.maximum(spec_dot, tr_spec * float(drop["highlight_strength"]) * 0.48)
+        shadow_w = np.maximum(shadow_w, tr_sh * float(drop["shadow_strength"]) * 0.45)
+
+    op = float(drop["opacity"])
+    shadow_w = np.where(shadow_w * op >= (1.0 / 510.0), np.clip(shadow_w * op, 0.0, 1.0), 0.0).astype(np.float32)
+    spec_dot = np.where(spec_dot * op >= (1.0 / 510.0), np.clip(spec_dot * op, 0.0, 1.0), 0.0).astype(np.float32)
+    caustic = np.where(caustic * op >= (1.0 / 510.0), np.clip(caustic * op, 0.0, 1.0), 0.0).astype(np.float32)
+    return shadow_w, spec_dot, caustic, (bx0, by0, bx1, by1)
+
+
+def apply_atmosphere(
+    base_u8: np.ndarray,
+    *,
+    flushes: list[dict[str, Any]],
+    terminator: dict[str, Any],
+    wetness: dict[str, Any],
+    gloss: list[dict[str, Any]],
+    droplets: list[dict[str, Any]],
+    rim: dict[str, Any],
+    wisps: list[dict[str, Any]],
+    ambient_haze: dict[str, Any],
+    bloom: dict[str, Any],
+    occluders: list[list[list[float]]],
+    occluder_feather: float,
+    global_mask: np.ndarray | None,
+    blend_space: str,
+    build_viz: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Apply deterministic local flushes, SSS terminator warmth, wet-surface optics, specular gloss strokes, lens droplets, rim light, rising vapor wisps, ambient haze, and highlight bloom.
+
+    Returns (out_u8, effective_mask_f32, viz_rgb_f32_or_none) where viz_rgb encodes (Flush+Terminator, Wet+Gloss+Drop+Rim+Bloom, Wisp+Haze) coverage.
+    """
+    full_h, full_w = base_u8.shape[:2]
+    rgb_srgb = base_u8[..., :3].astype(np.float32) / 255.0
+    rgb_work = srgb_to_linear(rgb_srgb) if blend_space == "linear" else rgb_srgb.copy()
+    luma = (0.299 * rgb_srgb[..., 0] + 0.587 * rgb_srgb[..., 1] + 0.114 * rgb_srgb[..., 2]).astype(np.float32)
+
+    wet_active = (wetness["darken"] > 0.0) or (wetness["sat_boost"] > 0.0) or (wetness["spec_boost"] > 0.0)
+    need_skin_gate = (
+        any(f["chroma_gate"] == "warm-skin" for f in flushes)
+        or (terminator["strength"] > 0.0 and terminator["chroma_gate"] == "warm-skin")
+        or (wet_active and wetness["chroma_gate"] == "warm-skin")
+        or any(g["chroma_gate"] == "warm-skin" and g["opacity"] > 0.0 for g in gloss)
+        or any(d["chroma_gate"] == "warm-skin" and d["opacity"] > 0.0 for d in droplets)
+        or (rim["strength"] > 0.0 and rim["chroma_gate"] == "warm-skin")
+        or (bloom["strength"] > 0.0 and bloom["chroma_gate"] == "warm-skin")
+    )
+    skin_gate = _compute_warm_skin_gate(rgb_srgb) if need_skin_gate else None
+    del rgb_srgb
+
+    occ_keep = np.ones((full_h, full_w), dtype=np.float32)
+    if occluders:
+        ss = 2 if full_w * full_h > 4_000_000 else 4
+        occ_img = Image.new("L", (full_w * ss, full_h * ss), 0)
+        od = ImageDraw.Draw(occ_img)
+        bounds = [0, 0, full_w, full_h]
+        for poly in occluders:
+            pts = [(x * ss, y * ss) for x, y in clip_polygon(poly, bounds, 4)]
+            if len(pts) >= 3:
+                od.polygon(pts, fill=255)
+        occ_f = np.asarray(occ_img.resize((full_w, full_h), Image.Resampling.BOX), dtype=np.float32) / 255.0
+        if occluder_feather > 0.0:
+            occ_f = blur_working_pixels(occ_f, occluder_feather)
+        occ_keep = np.clip(1.0 - occ_f, 0.0, 1.0)
+        del occ_f
+    if global_mask is not None:
+        occ_keep = np.clip(occ_keep * global_mask, 0.0, 1.0)
+    if base_u8.shape[2] == 4:
+        occ_keep = occ_keep * (base_u8[..., 3].astype(np.float32) / 255.0)
+
+    viz_flush = np.zeros((full_h, full_w), dtype=np.float32) if build_viz else None
+    viz_bloom = np.zeros((full_h, full_w), dtype=np.float32) if build_viz else None
+    viz_wisp = np.zeros((full_h, full_w), dtype=np.float32) if build_viz else None
+    eff_mask = np.zeros((full_h, full_w), dtype=np.float32)
+
+    # 1. Local highlight- & lineart-protected flushes.
+    for fl in flushes:
+        if fl["strength"] <= 0.0:
+            continue
+        cx, cy = fl["center"]
+        rx, ry = fl["radius"]
+        theta = math.radians(fl["rotate"])
+        ct, st = math.cos(theta), math.sin(theta)
+        extent = max(rx, ry) * 1.15 + 4.0
+        bx0 = max(0, int(math.floor(cx - extent)))
+        by0 = max(0, int(math.floor(cy - extent)))
+        bx1 = min(full_w, int(math.ceil(cx + extent)))
+        by1 = min(full_h, int(math.ceil(cy + extent)))
+        if bx0 >= bx1 or by0 >= by1:
+            continue
+
+        yy, xx = np.mgrid[by0:by1, bx0:bx1].astype(np.float32)
+        dx, dy = xx - cx, yy - cy
+        ux = (dx * ct + dy * st) / rx
+        uy = (-dx * st + dy * ct) / ry
+        r2 = ux * ux + uy * uy
+        inside = r2 < 1.0
+        if not np.any(inside):
+            continue
+
+        # Smooth window that hits exact 0 at r == 1.0 for clean finite support.
+        r = np.sqrt(np.clip(r2, 0.0, 1.0))
+        win = np.where(inside, np.power(1.0 - r * r, 2.0) * np.exp(-fl["falloff"] * 0.45 * r2), 0.0).astype(np.float32)
+
+        l_win = luma[by0:by1, bx0:bx1]
+        hp_w = 1.0 - fl["highlight_protect"] * smoothstep(0.76, 0.98, l_win)
+        lp_w = 1.0 - fl["lineart_protect"] * (1.0 - smoothstep(0.16, 0.42, l_win))
+        w = win * hp_w * lp_w * occ_keep[by0:by1, bx0:bx1] * float(fl["strength"])
+        if fl["chroma_gate"] == "warm-skin" and skin_gate is not None:
+            w = w * skin_gate[by0:by1, bx0:bx1]
+        w = np.where(w >= (1.0 / 510.0), np.clip(w, 0.0, 1.0), 0.0).astype(np.float32)
+        if not np.any(w > 0.0):
+            continue
+
+        fcol = np.array(fl["color"], dtype=np.float32) / 255.0
+        if blend_space == "linear":
+            fcol = srgb_to_linear(fcol)
+        src = rgb_work[by0:by1, bx0:bx1]
+        w3 = w[..., None]
+        mode = fl["mode"]
+        if mode == "multiply":
+            blended = src * (1.0 - w3 * (1.0 - fcol[None, None, :]))
+        elif mode == "tint":
+            blended = src * (1.0 - w3) + fcol[None, None, :] * w3
+        elif mode == "softlight":
+            sl = (1.0 - 2.0 * fcol[None, None, :]) * src * src + 2.0 * fcol[None, None, :] * src
+            blended = src * (1.0 - w3) + np.clip(sl, 0.0, 1.0) * w3
+        else:
+            # `subsurface`: translucent warm blood-flush preserving bright sheen and avoiding grey mud.
+            mul_part = src * (1.0 - w3 * (1.0 - fcol[None, None, :]))
+            lift_part = src + w3 * 0.30 * (fcol[None, None, :] - src) * (1.0 - src * 0.55)
+            blended = np.clip(0.72 * mul_part + 0.28 * lift_part, 0.0, 1.0)
+
+        rgb_work[by0:by1, bx0:bx1] = np.where(w3 > 0.0, blended, src)
+        if viz_flush is not None:
+            viz_flush[by0:by1, bx0:bx1] = np.maximum(viz_flush[by0:by1, bx0:bx1], w)
+        eff_mask[by0:by1, bx0:bx1] = np.maximum(eff_mask[by0:by1, bx0:bx1], w)
+
+    # 1b. SSS-style shadow-boundary (terminator) warm glow: follows lighting transitions inside skin.
+    if terminator["strength"] > 0.0:
+        roi = terminator["roi"] if terminator["roi"] is not None else [0, 0, full_w, full_h]
+        rx0, ry0, rx1, ry1 = roi
+        z_mask = _build_zones_mask(terminator["zones"], (full_h, full_w))[ry0:ry1, rx0:rx1]
+        l_r = luma[ry0:ry1, rx0:rx1]
+        m_base = occ_keep[ry0:ry1, rx0:rx1] * z_mask
+        if terminator["chroma_gate"] == "warm-skin" and skin_gate is not None:
+            m_base = m_base * skin_gate[ry0:ry1, rx0:rx1]
+        # Exclude dark lineart from normalized Gaussian so contours/hair never inject false shadow bleed.
+        dark_line = 1.0 - smoothstep(0.24, 0.48, l_r)
+        m_valid = m_base * (1.0 - dark_line)
+        if np.any(m_valid > 0.02):
+            sig = float(terminator["sigma"])
+            num = blur_working_pixels(l_r * m_valid, sig)
+            den = blur_working_pixels(m_valid, sig)
+            l_soft = np.divide(num, den, out=l_r.copy(), where=den > 0.08)
+            # Medium-scale normalized luma isolates broad form-shadow transitions while rejecting narrow filaments/creases.
+            sig_mid = max(2.2, sig * 0.28)
+            num_m = blur_working_pixels(l_r * m_valid, sig_mid)
+            den_m = blur_working_pixels(m_valid, sig_mid)
+            l_mid = np.divide(num_m, den_m, out=l_r.copy(), where=den_m > 0.08)
+            raw_edge = np.maximum(0.0, l_soft - l_mid)
+            gain = float(terminator["gain"])
+            edge_w = smoothstep(0.008, 0.008 + 1.0 / gain, raw_edge)
+            # Suppress narrow dark pits (creases/pinholes) and immediate dark-lineart halos (hair strands/contours).
+            local_dip = np.maximum(0.0, blur_working_pixels(l_r, 3.5) - l_r)
+            pit_keep = 1.0 - smoothstep(0.032, 0.105, local_dip)
+            line_halo = blur_working_pixels(dark_line, 2.8)
+            halo_keep = 1.0 - float(terminator["lineart_protect"]) * smoothstep(0.06, 0.32, line_halo)
+            hp_w = 1.0 - float(terminator["highlight_protect"]) * smoothstep(0.76, 0.96, l_r)
+            lp_w = 1.0 - float(terminator["lineart_protect"]) * dark_line
+            tw = edge_w * m_valid * pit_keep * halo_keep * hp_w * lp_w * float(terminator["strength"])
+            tw = np.where(tw >= (1.0 / 510.0), np.clip(tw, 0.0, 1.0), 0.0).astype(np.float32)
+            if np.any(tw > 0.0):
+                tcol = np.array(terminator["color"], dtype=np.float32) / 255.0
+                if blend_space == "linear":
+                    tcol = srgb_to_linear(tcol)
+                src_r = rgb_work[ry0:ry1, rx0:rx1]
+                tw3 = tw[..., None]
+                # Shift hue/chroma toward warm peach-orange while preserving luminance structure.
+                mul_t = src_r * (1.0 - tw3 * (1.0 - tcol[None, None, :]))
+                lift_t = src_r + tw3 * 0.35 * (tcol[None, None, :] - src_r) * (1.0 - src_r * 0.45)
+                tinted = np.clip(0.62 * mul_t + 0.38 * lift_t, 0.0, 1.0)
+                l_src = 0.299 * src_r[..., 0] + 0.587 * src_r[..., 1] + 0.114 * src_r[..., 2]
+                l_tin = 0.299 * tinted[..., 0] + 0.587 * tinted[..., 1] + 0.114 * tinted[..., 2]
+                l_ratio = np.clip(np.divide(l_src, l_tin, out=np.ones_like(l_src), where=l_tin > 1e-4), 0.88, 1.12)
+                tinted_lp = np.clip(tinted * l_ratio[..., None], 0.0, 1.0)
+                rgb_work[ry0:ry1, rx0:rx1] = np.where(tw3 > 0.0, tinted_lp, src_r)
+                if viz_flush is not None:
+                    viz_flush[ry0:ry1, rx0:rx1] = np.maximum(viz_flush[ry0:ry1, rx0:rx1], tw)
+                eff_mask[ry0:ry1, rx0:rx1] = np.maximum(eff_mask[ry0:ry1, rx0:rx1], tw)
+
+    # 1c. Wet-surface optics: slight diffuse darkening + warm saturation rise + crisp specular glints.
+    if wet_active:
+        roi = wetness["roi"] if wetness["roi"] is not None else [0, 0, full_w, full_h]
+        rx0, ry0, rx1, ry1 = roi
+        z_mask = _build_zones_mask(wetness["zones"], (full_h, full_w))[ry0:ry1, rx0:rx1]
+        l_r = luma[ry0:ry1, rx0:rx1]
+        lp_w = 1.0 - float(wetness["lineart_protect"]) * (1.0 - smoothstep(0.20, 0.44, l_r))
+        wm = occ_keep[ry0:ry1, rx0:rx1] * z_mask * lp_w
+        if wetness["chroma_gate"] == "warm-skin" and skin_gate is not None:
+            wm = wm * skin_gate[ry0:ry1, rx0:rx1]
+        wm = np.where(wm >= (1.0 / 510.0), np.clip(wm, 0.0, 1.0), 0.0).astype(np.float32)
+        if np.any(wm > 0.0):
+            src_r = rgb_work[ry0:ry1, rx0:rx1]
+            # Crisp specular peak detector: combines bright lit planes with local positive curvature peaks.
+            th = float(wetness["spec_threshold"])
+            l_local_fine = blur_working_pixels(l_r, 4.5)
+            l_local_med = blur_working_pixels(l_r, 14.0)
+            crest = np.maximum(
+                smoothstep(0.004, 0.045, np.maximum(0.0, l_r - l_local_fine)),
+                smoothstep(0.008, 0.065, np.maximum(0.0, l_r - l_local_med)) * 0.85,
+            )
+            hi_plane = smoothstep(th, min(0.995, th + 0.16), l_r)
+            spec_raw = np.clip(hi_plane * (0.45 + 0.85 * crest), 0.0, 1.0)
+            spec_w = np.power(spec_raw, float(wetness["spec_sharpness"]) * 0.40) * wm * float(wetness["spec_boost"])
+            spec_w = np.where(spec_w >= (1.0 / 510.0), np.clip(spec_w, 0.0, 1.0), 0.0).astype(np.float32)
+
+            # Non-specular diffuse wetting (subtle darkening + saturation lift), excluded from specular zones.
+            diff_w = wm * (1.0 - smoothstep(max(0.0, th - 0.10), min(1.0, th + 0.04), l_r)) * (1.0 - np.clip(spec_raw * 1.25, 0.0, 1.0))
+            out_r = src_r.copy()
+            if wetness["darken"] > 0.0 or wetness["sat_boost"] > 0.0:
+                l_cur = (0.299 * out_r[..., 0] + 0.587 * out_r[..., 1] + 0.114 * out_r[..., 2])[..., None]
+                sat_g = 1.0 + float(wetness["sat_boost"]) * diff_w[..., None]
+                dark_g = 1.0 - float(wetness["darken"]) * diff_w[..., None]
+                out_r = np.clip((l_cur + (out_r - l_cur) * sat_g) * dark_g, 0.0, 1.0)
+            if wetness["spec_boost"] > 0.0 and np.any(spec_w > 0.0):
+                scol = np.array(wetness["spec_color"], dtype=np.float32) / 255.0
+                if blend_space == "linear":
+                    scol = srgb_to_linear(scol)
+                s3 = spec_w[..., None] * scol[None, None, :]
+                out_r = np.clip(1.0 - (1.0 - out_r) * (1.0 - s3), 0.0, 1.0)
+
+            wet_eff = np.maximum(
+                diff_w * max(float(wetness["darken"]), float(wetness["sat_boost"])),
+                spec_w,
+            )
+            wet_eff = np.where(wet_eff >= (1.0 / 510.0), np.clip(wet_eff, 0.0, 1.0), 0.0).astype(np.float32)
+            rgb_work[ry0:ry1, rx0:rx1] = np.where(wet_eff[..., None] > 0.0, out_r, src_r)
+            if viz_bloom is not None:
+                viz_bloom[ry0:ry1, rx0:rx1] = np.maximum(viz_bloom[ry0:ry1, rx0:rx1], np.maximum(spec_w, wet_eff))
+            eff_mask[ry0:ry1, rx0:rx1] = np.maximum(eff_mask[ry0:ry1, rx0:rx1], wet_eff)
+
+    # 1d. Curved asymmetric specular gloss strokes (liquid surface sheen ribbons/patches).
+    for gl in gloss:
+        if gl["opacity"] <= 0.0:
+            continue
+        core, collar, bbox = _render_gloss_stroke(gl, (full_h, full_w))
+        if bbox is None or (not np.any(core > 0.0) and not np.any(collar > 0.0)):
+            continue
+        bx0, by0, bx1, by1 = bbox
+        l_sub = luma[by0:by1, bx0:bx1]
+        lp_w = 1.0 - float(gl["lineart_protect"]) * (1.0 - smoothstep(0.24, 0.48, l_sub))
+        gate = occ_keep[by0:by1, bx0:bx1] * lp_w
+        if gl["chroma_gate"] == "warm-skin" and skin_gate is not None:
+            gate = gate * skin_gate[by0:by1, bx0:bx1]
+        op = float(gl["opacity"])
+        sw = np.where(core * gate * op >= (1.0 / 510.0), np.clip(core * gate * op, 0.0, 1.0), 0.0).astype(np.float32)
+        if not np.any(sw > 0.0):
+            continue
+        dip_eff = float(gl["contrast_dip"]) * min(1.0, op / 0.15)
+        cw = np.where(collar * gate * dip_eff >= (1.0 / 510.0), collar * gate, 0.0).astype(np.float32)
+        src = rgb_work[by0:by1, bx0:bx1]
+        out_s = src.copy()
+        if np.any(cw > 0.0):
+            dip = dip_eff * cw[..., None]
+            l_cur = (0.299 * out_s[..., 0] + 0.587 * out_s[..., 1] + 0.114 * out_s[..., 2])[..., None]
+            out_s = np.clip((l_cur + (out_s - l_cur) * (1.0 + dip * 2.2)) * (1.0 - dip), 0.0, 1.0)
+        gcol = np.array(gl["color"], dtype=np.float32) / 255.0
+        if blend_space == "linear":
+            gcol = srgb_to_linear(gcol)
+        a3 = sw[..., None]
+        scr = 1.0 - (1.0 - out_s) * (1.0 - a3 * gcol[None, None, :])
+        direct = out_s * (1.0 - a3) + gcol[None, None, :] * a3
+        out_s = np.clip(0.42 * scr + 0.58 * direct, 0.0, 1.0)
+        g_eff = np.maximum(sw, cw * dip_eff)
+        g_eff = np.where(g_eff >= (1.0 / 510.0), np.clip(g_eff, 0.0, 1.0), 0.0).astype(np.float32)
+        rgb_work[by0:by1, bx0:bx1] = np.where(g_eff[..., None] > 0.0, out_s, src)
+        if viz_bloom is not None:
+            viz_bloom[by0:by1, bx0:bx1] = np.maximum(viz_bloom[by0:by1, bx0:bx1], np.maximum(sw, g_eff))
+        eff_mask[by0:by1, bx0:bx1] = np.maximum(eff_mask[by0:by1, bx0:bx1], g_eff)
+
+    # 1e. Optical lens water droplets & gravity trickle trails.
+    for dr in droplets:
+        if dr["opacity"] <= 0.0:
+            continue
+        sh_w, sp_w, ca_w, bbox = _render_droplet_patch(dr, (full_h, full_w))
+        if bbox is None or not (np.any(sh_w > 0.0) or np.any(sp_w > 0.0) or np.any(ca_w > 0.0)):
+            continue
+        bx0, by0, bx1, by1 = bbox
+        l_sub = luma[by0:by1, bx0:bx1]
+        lp_w = 1.0 - float(dr["lineart_protect"]) * (1.0 - smoothstep(0.20, 0.44, l_sub))
+        gate = occ_keep[by0:by1, bx0:bx1] * lp_w
+        if dr["chroma_gate"] == "warm-skin" and skin_gate is not None:
+            gate = gate * skin_gate[by0:by1, bx0:bx1]
+        sh_w = np.where(sh_w * gate >= (1.0 / 510.0), sh_w * gate, 0.0).astype(np.float32)
+        sp_w = np.where(sp_w * gate >= (1.0 / 510.0), sp_w * gate, 0.0).astype(np.float32)
+        ca_w = np.where(ca_w * gate >= (1.0 / 510.0), ca_w * gate, 0.0).astype(np.float32)
+        d_eff = np.maximum(sh_w, np.maximum(sp_w, ca_w))
+        if not np.any(d_eff > 0.0):
+            continue
+        src = rgb_work[by0:by1, bx0:bx1]
+        out_d = src.copy()
+        if np.any(sh_w > 0.0):
+            # Subtle warm-tinted translucent lens shadow (never muddy grey).
+            sh_tint = np.array([0.52, 0.36, 0.34], dtype=np.float32)
+            if blend_space == "linear":
+                sh_tint = srgb_to_linear(sh_tint)
+            out_d = out_d * (1.0 - sh_w[..., None] * (1.0 - sh_tint[None, None, :]))
+        if np.any(ca_w > 0.0):
+            c_col = np.array([1.0, 0.96, 0.93], dtype=np.float32)
+            if blend_space == "linear":
+                c_col = srgb_to_linear(c_col)
+            out_d = np.clip(out_d + ca_w[..., None] * 0.45 * (c_col[None, None, :] - out_d), 0.0, 1.0)
+        if np.any(sp_w > 0.0):
+            p_col = np.array([1.0, 0.995, 0.99], dtype=np.float32)
+            if blend_space == "linear":
+                p_col = srgb_to_linear(p_col)
+            out_d = np.clip(out_d * (1.0 - sp_w[..., None]) + p_col[None, None, :] * sp_w[..., None], 0.0, 1.0)
+        rgb_work[by0:by1, bx0:bx1] = np.where(d_eff[..., None] > 0.0, out_d, src)
+        if viz_bloom is not None:
+            viz_bloom[by0:by1, bx0:bx1] = np.maximum(viz_bloom[by0:by1, bx0:bx1], d_eff)
+        eff_mask[by0:by1, bx0:bx1] = np.maximum(eff_mask[by0:by1, bx0:bx1], d_eff)
+
+    # 1f. Optional cool/ambient rim-light reflection along outer surface contour.
+    if rim["strength"] > 0.0:
+        roi = rim["roi"] if rim["roi"] is not None else [0, 0, full_w, full_h]
+        rx0, ry0, rx1, ry1 = roi
+        z_mask = _build_zones_mask(rim["zones"], (full_h, full_w))[ry0:ry1, rx0:rx1]
+        l_r = luma[ry0:ry1, rx0:rx1]
+        dark_line = 1.0 - smoothstep(0.22, 0.46, l_r)
+        surf = skin_gate[ry0:ry1, rx0:rx1] if (rim["chroma_gate"] == "warm-skin" and skin_gate is not None) else smoothstep(0.35, 0.65, l_r)
+        surf_soft = blur_working_pixels(surf, float(rim["sigma"]))
+        edge = np.maximum(0.0, surf - surf_soft)
+        if rim["side"] != "both":
+            gx = np.zeros_like(surf_soft)
+            gx[:, 1:-1] = surf_soft[:, 2:] - surf_soft[:, :-2]
+            side_w = smoothstep(0.0, 0.12, gx) if rim["side"] == "left" else smoothstep(0.0, 0.12, -gx)
+            edge = edge * side_w
+        rw = smoothstep(0.02, 0.02 + 1.0 / float(rim["gain"]), edge) * smoothstep(0.35, 0.72, surf)
+        rw = rw * z_mask * occ_keep[ry0:ry1, rx0:rx1] * (1.0 - float(rim["lineart_protect"]) * dark_line) * float(rim["strength"])
+        rw = np.where(rw >= (1.0 / 510.0), np.clip(rw, 0.0, 1.0), 0.0).astype(np.float32)
+        if np.any(rw > 0.0):
+            rcol = np.array(rim["color"], dtype=np.float32) / 255.0
+            if blend_space == "linear":
+                rcol = srgb_to_linear(rcol)
+            src_r = rgb_work[ry0:ry1, rx0:rx1]
+            r3 = rw[..., None]
+            blended_r = np.clip(0.55 * (1.0 - (1.0 - src_r) * (1.0 - r3 * rcol[None, None, :])) + 0.45 * (src_r * (1.0 - r3) + rcol[None, None, :] * r3), 0.0, 1.0)
+            rgb_work[ry0:ry1, rx0:rx1] = np.where(r3 > 0.0, blended_r, src_r)
+            if viz_bloom is not None:
+                viz_bloom[ry0:ry1, rx0:rx1] = np.maximum(viz_bloom[ry0:ry1, rx0:rx1], rw)
+            eff_mask[ry0:ry1, rx0:rx1] = np.maximum(eff_mask[ry0:ry1, rx0:rx1], rw)
+
+    # 2. Subtle warm air / highlight bloom.
+    if bloom["strength"] > 0.0:
+        roi = bloom["roi"] if bloom["roi"] is not None else [0, 0, full_w, full_h]
+        rx0, ry0, rx1, ry1 = roi
+        src_r = rgb_work[ry0:ry1, rx0:rx1]
+        l_r = luma[ry0:ry1, rx0:rx1]
+        hi = smoothstep(float(bloom["threshold"]), 1.0, l_r)
+        if bloom["chroma_gate"] == "warm-skin" and skin_gate is not None:
+            hi = hi * skin_gate[ry0:ry1, rx0:rx1]
+        hi = hi * occ_keep[ry0:ry1, rx0:rx1]
+        glow = blur_working_pixels(hi, float(bloom["radius"])) * float(bloom["strength"])
+        glow = glow * occ_keep[ry0:ry1, rx0:rx1]
+        glow = np.where(glow >= (1.0 / 510.0), np.clip(glow, 0.0, 1.0), 0.0).astype(np.float32)
+        if np.any(glow > 0.0):
+            bcol = np.array(bloom["color"], dtype=np.float32) / 255.0
+            if blend_space == "linear":
+                bcol = srgb_to_linear(bcol)
+            g3 = glow[..., None] * bcol[None, None, :]
+            rgb_work[ry0:ry1, rx0:rx1] = np.clip(1.0 - (1.0 - src_r) * (1.0 - g3), 0.0, 1.0)
+            if viz_bloom is not None:
+                viz_bloom[ry0:ry1, rx0:rx1] = np.maximum(viz_bloom[ry0:ry1, rx0:rx1], glow)
+            eff_mask[ry0:ry1, rx0:rx1] = np.maximum(eff_mask[ry0:ry1, rx0:rx1], glow)
+
+    # 2b. Optional background / dark-region ambient humidity haze (preserves bright foreground clarity).
+    if ambient_haze["strength"] > 0.0:
+        roi = ambient_haze["roi"] if ambient_haze["roi"] is not None else [0, 0, full_w, full_h]
+        rx0, ry0, rx1, ry1 = roi
+        l_r = luma[ry0:ry1, rx0:rx1]
+        ml = float(ambient_haze["max_luma"])
+        lf = float(ambient_haze["luma_feather"])
+        dark_w = 1.0 - smoothstep(max(0.0, ml - lf), min(1.0, ml + lf), l_r)
+        # Softly feather non-canvas-edge ROI borders so ambient haze never forms a hard rectangle seam.
+        roi_w = np.ones_like(dark_w, dtype=np.float32)
+        if ambient_haze["roi"] is not None:
+            rh, rw = dark_w.shape
+            f_px = float(min(32, max(8, min(rh, rw) // 8)))
+            yy_r, xx_r = np.mgrid[0:rh, 0:rw].astype(np.float32)
+            if rx0 > 0:
+                roi_w *= smoothstep(0.0, f_px, xx_r)
+            if rx1 < full_w:
+                roi_w *= smoothstep(0.0, f_px, (rw - 1.0) - xx_r)
+            if ry0 > 0:
+                roi_w *= smoothstep(0.0, f_px, yy_r)
+            if ry1 < full_h:
+                roi_w *= smoothstep(0.0, f_px, (rh - 1.0) - yy_r)
+        hw = dark_w * roi_w * occ_keep[ry0:ry1, rx0:rx1] * float(ambient_haze["strength"])
+        hw = np.where(hw >= (1.0 / 510.0), np.clip(hw, 0.0, 1.0), 0.0).astype(np.float32)
+        if np.any(hw > 0.0):
+            hcol = np.array(ambient_haze["color"], dtype=np.float32) / 255.0
+            if blend_space == "linear":
+                hcol = srgb_to_linear(hcol)
+            src_r = rgb_work[ry0:ry1, rx0:rx1]
+            h3 = hw[..., None]
+            rgb_work[ry0:ry1, rx0:rx1] = np.clip(1.0 - (1.0 - src_r) * (1.0 - h3 * hcol[None, None, :]), 0.0, 1.0)
+            if viz_wisp is not None:
+                viz_wisp[ry0:ry1, rx0:rx1] = np.maximum(viz_wisp[ry0:ry1, rx0:rx1], hw)
+            eff_mask[ry0:ry1, rx0:rx1] = np.maximum(eff_mask[ry0:ry1, rx0:rx1], hw)
+
+    # 3. Procedural rising wispy vapor strands.
+    for wp in wisps:
+        if wp["opacity"] <= 0.0:
+            continue
+        dens, bbox = _render_wisp_density(wp, (full_h, full_w))
+        if bbox is None or not np.any(dens > 0.0):
+            continue
+        bx0, by0, bx1, by1 = bbox
+        a = dens * float(wp["opacity"]) * occ_keep[by0:by1, bx0:bx1]
+        a = np.where(a >= (1.0 / 510.0), np.clip(a, 0.0, 1.0), 0.0).astype(np.float32)
+        if not np.any(a > 0.0):
+            continue
+        wcol = np.array(wp["color"], dtype=np.float32) / 255.0
+        if blend_space == "linear":
+            wcol = srgb_to_linear(wcol)
+        src = rgb_work[by0:by1, bx0:bx1]
+        a3 = a[..., None]
+        if wp["blend_mode"] == "screen":
+            blended = 1.0 - (1.0 - src) * (1.0 - a3 * wcol[None, None, :])
+        else:
+            blended = src * (1.0 - a3) + wcol[None, None, :] * a3
+        rgb_work[by0:by1, bx0:bx1] = np.where(a3 > 0.0, np.clip(blended, 0.0, 1.0), src)
+        if viz_wisp is not None:
+            viz_wisp[by0:by1, bx0:bx1] = np.maximum(viz_wisp[by0:by1, bx0:bx1], a)
+        eff_mask[by0:by1, bx0:bx1] = np.maximum(eff_mask[by0:by1, bx0:bx1], a)
+
+    out_srgb = linear_to_srgb(rgb_work) if blend_space == "linear" else np.clip(rgb_work, 0.0, 1.0)
+    del rgb_work, luma, occ_keep, skin_gate
+    out_u8 = base_u8.copy()
+    out_u8[..., :3] = np.rint(out_srgb * 255.0).astype(np.uint8)
+    del out_srgb
+    out_u8[eff_mask == 0.0] = base_u8[eff_mask == 0.0]
+    viz_rgb = np.stack([viz_flush, viz_bloom, viz_wisp], axis=-1) if build_viz else None
+    return out_u8, eff_mask, viz_rgb
+
+
+def build_atmosphere_preview_sheet(
+    base_u8: np.ndarray,
+    comp_u8: np.ndarray,
+    viz_rgb: np.ndarray,
+    *,
+    flushes: list[dict[str, Any]],
+    gloss: list[dict[str, Any]],
+    droplets: list[dict[str, Any]],
+    wisps: list[dict[str, Any]],
+    occluders: list[list[list[float]]],
+    preview_max_dim: int = 960,
+) -> Image.Image:
+    full_h, full_w = base_u8.shape[:2]
+    scale = min(1.0, float(preview_max_dim) / float(max(full_w, full_h)))
+    pw = max(1, int(round(full_w * scale)))
+    ph = max(1, int(round(full_h * scale)))
+    resample = Image.Resampling.LANCZOS if scale < 1.0 else Image.Resampling.NEAREST
+
+    base_rgb = _rgba_on_checkerboard(base_u8)
+    comp_rgb = _rgba_on_checkerboard(comp_u8)
+
+    # Panel 1: Original + rulers + flush ellipses + wisp arrows + occluders.
+    p1 = Image.fromarray(base_rgb).resize((pw, ph), resample)
+    d1 = ImageDraw.Draw(p1)
+    _draw_canvas_rulers(d1, full_w, full_h, scale)
+    for fl in flushes:
+        cx, cy = fl["center"]
+        rx, ry = fl["radius"]
+        th = math.radians(fl["rotate"])
+        pts = []
+        for deg in range(0, 360, 15):
+            a = math.radians(deg)
+            ex, ey = rx * math.cos(a), ry * math.sin(a)
+            px = (cx + ex * math.cos(th) - ey * math.sin(th)) * scale
+            py = (cy + ex * math.sin(th) + ey * math.cos(th)) * scale
+            pts.append((px, py))
+        d1.polygon(pts, outline=(255, 80, 160))
+        d1.ellipse([cx * scale - 3, cy * scale - 3, cx * scale + 3, cy * scale + 3], fill=(255, 80, 160))
+    for gl in gloss:
+        gpts = [(pt[0] * scale, pt[1] * scale) for pt in gl["points"]]
+        if len(gpts) >= 2:
+            d1.line(gpts, fill=(100, 255, 140), width=2)
+    for dr in droplets:
+        cx, cy = dr["center"]
+        d1.ellipse([cx * scale - 2, cy * scale - 2, cx * scale + 2, cy * scale + 2], outline=(160, 255, 220))
+    for wp in wisps:
+        ox, oy = wp["origin"]
+        oy_start = oy - float(wp.get("gap", 0.0))
+        tx, ty = ox + wp["drift_x"], oy_start - wp["height"]
+        if oy_start < oy:
+            d1.line([(ox * scale, oy * scale), (ox * scale, oy_start * scale)], fill=(90, 150, 180), width=1)
+        d1.line([(ox * scale, oy_start * scale), (tx * scale, ty * scale)], fill=(0, 230, 255), width=2)
+        d1.ellipse([ox * scale - 4, oy * scale - 4, ox * scale + 4, oy * scale + 4], fill=(0, 230, 255))
+    for poly in occluders:
+        pts = [(x * scale, y * scale) for x, y in clip_polygon(poly, [0, 0, full_w, full_h], 4)]
+        if len(pts) >= 3:
+            d1.polygon(pts, outline=(255, 220, 40))
+
+    # Panel 2: 3-channel effect heatmap (R=Flush, G=Bloom, B=Wisp), boosted for legibility.
+    heat = np.clip(viz_rgb * 2.2, 0.0, 1.0)
+    p2 = Image.fromarray(np.rint(heat * 255.0).astype(np.uint8)).resize((pw, ph), resample)
+
+    # Panel 3: Full result.
+    p3 = Image.fromarray(comp_rgb).resize((pw, ph), resample)
+
+    # Panel 4: Split compare (Orig | Atmo).
+    split_p = max(1, min(pw - 1, pw // 2))
+    p4_base = Image.fromarray(base_rgb).resize((pw, ph), resample)
+    p4 = p3.copy()
+    p4.paste(p4_base.crop((0, 0, split_p, ph)), (0, 0))
+    d4 = ImageDraw.Draw(p4)
+    d4.line([(split_p, 0), (split_p, ph)], fill=(255, 60, 180), width=2)
+    d4.text((6, 6), "ORIG", fill=(255, 255, 0))
+    d4.text((min(pw - 44, split_p + 6), 6), "ATMO", fill=(0, 255, 200))
+
+    pad, header = 8, 24
+    canvas = Image.new("RGB", (pw * 2 + pad * 3, ph * 2 + header * 2 + pad * 3), (24, 24, 28))
+    cd = ImageDraw.Draw(canvas)
+    panels = [
+        ("1. Guides (Flush=Pink, Wisp=Cyan)", p1, pad, pad),
+        ("2. Effect Map (R=Flush/SSS G=Wet/Bloom B=Wisp/Haze)", p2, pad * 2 + pw, pad),
+        ("3. Atmosphere Result", p3, pad, pad * 2 + header + ph),
+        ("4. Split Compare (Orig | Atmo)", p4, pad * 2 + pw, pad * 2 + header + ph),
+    ]
+    for title, im_p, ox, oy in panels:
+        cd.text((ox + 4, oy + 4), title, fill=(235, 235, 240))
+        canvas.paste(im_p, (ox, oy + header))
+    return canvas
+
+
+def run_atmosphere(
+    params: dict[str, Any],
+    mode: str,
+    *,
+    recipe_path: Path | None = None,
+    spec_path: Path | None = None,
+) -> dict[str, Any]:
+    allowed = ATMO_TOP_DEFAULTS.keys() | {
+        "original", "out", "json_out", "mask_out", "mask",
+        "flushes", "terminator", "wetness", "gloss", "droplets", "rim", "wisps", "ambient_haze", "bloom", "occluders",
+    }
+    unknown = params.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown atmosphere option(s): {', '.join(sorted(unknown))}")
+    p = ATMO_TOP_DEFAULTS | params
+    if p["blend_space"] not in ("srgb", "linear"):
+        raise ValueError("blend_space must be 'srgb' or 'linear'")
+    if p["base_alpha_mode"] != "preserve":
+        raise ValueError("atmosphere only supports base_alpha_mode='preserve'")
+    p["occluder_feather"] = finite_number(p["occluder_feather"], "occluder_feather")
+    if not 0.0 <= p["occluder_feather"] <= 256.0:
+        raise ValueError("occluder_feather must be within [0, 256]")
+    p["preview_max_dim"] = finite_number(p["preview_max_dim"], "preview_max_dim", integer=True)
+    if not 64 <= p["preview_max_dim"] <= 4096:
+        raise ValueError("preview_max_dim must be within [64, 4096]")
+
+    paths = _resolve_module_paths(
+        p,
+        mode,
+        input_keys=("original", "mask"),
+        required_inputs=("original",),
+        output_keys=("out", "json_out", "mask_out"),
+        png_only_outputs=("mask_out",),
+        recipe_path=recipe_path or spec_path,
+    )
+    original_path, out_path = paths["original"], paths["out"]
+    original_bytes = original_path.read_bytes()
+    with Image.open(io.BytesIO(original_bytes)) as im:
+        check_image_format(im, "original")
+        orig_mode = im.mode
+        base = np.array(im)
+        metadata = {k: im.info[k] for k in ("icc_profile", "exif", "dpi") if k in im.info}
+        orientation = im.getexif().get(274)
+        if "exif" not in metadata and im.getexif():
+            metadata["exif"] = im.getexif().tobytes()
+
+    full_h, full_w = base.shape[:2]
+    raw_flushes = [] if p.get("flushes") is None else p["flushes"]
+    raw_gloss = [] if p.get("gloss") is None else p["gloss"]
+    raw_droplets = [] if p.get("droplets") is None else p["droplets"]
+    raw_wisps = [] if p.get("wisps") is None else p["wisps"]
+    if not isinstance(raw_flushes, list) or not isinstance(raw_wisps, list) or not isinstance(raw_gloss, list) or not isinstance(raw_droplets, list):
+        raise ValueError("flushes, gloss, droplets, and wisps must be lists")
+    flushes = [_validate_atmo_flush(it, idx, full_w, full_h) for idx, it in enumerate(raw_flushes)]
+    terminator = _validate_atmo_terminator(p.get("terminator"), full_w, full_h)
+    wetness = _validate_atmo_wetness(p.get("wetness"), full_w, full_h)
+    gloss = [_validate_atmo_gloss(it, idx, full_w, full_h) for idx, it in enumerate(raw_gloss)]
+    droplets = [_validate_atmo_droplet(it, idx, full_w, full_h) for idx, it in enumerate(raw_droplets)]
+    rim = _validate_atmo_rim(p.get("rim"), full_w, full_h)
+    wisps = [_validate_atmo_wisp(it, idx, full_w, full_h) for idx, it in enumerate(raw_wisps)]
+    ambient_haze = _validate_atmo_haze(p.get("ambient_haze"), full_w, full_h)
+    bloom = _validate_atmo_bloom(p.get("bloom"), full_w, full_h)
+
+    raw_occ = [] if p.get("occluders") is None else p["occluders"]
+    if not isinstance(raw_occ, (list, tuple)):
+        raise ValueError("occluders must be a list of polygons")
+    occluders: list[list[list[float]]] = []
+    for poly in raw_occ:
+        if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+            raise ValueError("Each occluder polygon must have at least three points")
+        occluders.append([vector(pt, "occluder point", 2) for pt in poly])
+
+    global_mask = _load_single_frame_mask(paths["mask"], (full_w, full_h), role="mask") if "mask" in paths else None
+
+    full_out, eff_mask, viz_rgb = apply_atmosphere(
+        base,
+        flushes=flushes,
+        terminator=terminator,
+        wetness=wetness,
+        gloss=gloss,
+        droplets=droplets,
+        rim=rim,
+        wisps=wisps,
+        ambient_haze=ambient_haze,
+        bloom=bloom,
+        occluders=occluders,
+        occluder_feather=p["occluder_feather"],
+        global_mask=global_mask,
+        blend_space=p["blend_space"],
+        build_viz=(mode == "preview"),
+    )
+    full_mask = mask_bytes(eff_mask)
+    ys, xs = np.where(full_mask != 0)
+    affected_bbox = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1] if xs.size else None
+
+    changed_mem = np.any(full_out != base, axis=-1)
+    outside_mem = int(np.count_nonzero(changed_mem & (full_mask == 0)))
+    if outside_mem:
+        raise ValueError("Lossless invariant violated in atmosphere output")
+
+    resolved_recipe = {k: p[k] for k in ATMO_TOP_DEFAULTS}
+    resolved_recipe.update(
+        original=str(original_path),
+        flushes=flushes,
+        terminator=terminator,
+        wetness=wetness,
+        gloss=gloss,
+        droplets=droplets,
+        rim=rim,
+        wisps=wisps,
+        ambient_haze=ambient_haze,
+        bloom=bloom,
+        occluders=occluders,
+        mask=str(paths["mask"]) if "mask" in paths else None,
+    )
+    report: dict[str, Any] = {
+        "status": "ok",
+        "command": f"atmosphere {mode}",
+        "orig_mode": orig_mode,
+        "canvas_size": [full_w, full_h],
+        "exif_orientation": orientation,
+        "has_icc_profile": bool(metadata.get("icc_profile")),
+        "metrics": {
+            "flush_count": len(flushes),
+            "terminator_active": terminator["strength"] > 0.0,
+            "wetness_active": (wetness["darken"] > 0.0) or (wetness["sat_boost"] > 0.0) or (wetness["spec_boost"] > 0.0),
+            "gloss_count": len(gloss),
+            "droplet_count": len(droplets),
+            "rim_active": rim["strength"] > 0.0,
+            "wisp_count": len(wisps),
+            "ambient_haze_active": ambient_haze["strength"] > 0.0,
+            "bloom_active": bloom["strength"] > 0.0,
+            "affected_bbox": affected_bbox,
+            "affected_coverage": round(float(np.mean(full_mask > 0)), 4),
+            "pixels_changed_outside_alpha": outside_mem,
+            "total_pixels_modified": int(np.count_nonzero(changed_mem)),
+        },
+        "recipe": resolved_recipe,
+        "json_out": str(paths["json_out"]),
+    }
+
+    input_paths = tuple(path for key, path in paths.items() if key not in ("out", "json_out", "mask_out"))
+    if spec_path is not None:
+        input_paths = input_paths + (spec_path,)
+    if recipe_path is not None:
+        input_paths = input_paths + (recipe_path,)
+
+    with output_transaction(input_paths) as prepare:
+        if mode == "preview":
+            sheet = build_atmosphere_preview_sheet(
+                base,
+                full_out,
+                viz_rgb,
+                flushes=flushes,
+                gloss=gloss,
+                droplets=droplets,
+                wisps=wisps,
+                occluders=occluders,
+                preview_max_dim=p["preview_max_dim"],
+            )
+            sheet.save(prepare(out_path))
+            report["preview_path"] = str(out_path)
+        else:
+            hashes = {"original_sha256": hashlib.sha256(original_bytes).hexdigest()}
+            Image.fromarray(full_out).save(prepare(out_path), format="PNG", **metadata)
+            output_bytes = out_path.read_bytes()
+            hashes["output_sha256"] = hashlib.sha256(output_bytes).hexdigest()
+            with Image.open(io.BytesIO(output_bytes)) as saved:
+                if saved.format != "PNG" or saved.mode != orig_mode or saved.size != (full_w, full_h):
+                    raise ValueError("Lossless audit failed: PNG format, dimensions or channels changed")
+                disk_pixels = np.asarray(saved)
+            del output_bytes
+            changed = np.any(disk_pixels != base, axis=-1)
+            outside = int(np.count_nonzero(changed & (full_mask == 0)))
+            if outside or not np.array_equal(disk_pixels, full_out):
+                raise ValueError(f"Lossless disk audit failed: {outside} pixels changed outside effective mask")
+            report["metrics"].update(
+                full_pixels_changed_outside_alpha=outside,
+                total_pixels_modified=int(np.count_nonzero(changed)),
+            )
+            report.update(output_path=str(out_path), hashes=hashes)
+            if "mask_out" in paths:
+                Image.fromarray(full_mask).save(prepare(paths["mask_out"]), format="PNG")
+                report["mask_out"] = str(paths["mask_out"])
+        content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+        prepare(paths["json_out"]).write_text(content + "\n", encoding="utf-8", newline="\r\n")
+        if mode == "render":
+            for key, path in paths.items():
+                if key != "out" and out_path.samefile(path):
+                    raise ValueError(f"Audited PNG aliases {key}: {path}")
+            if sha256_file(out_path) != hashes["output_sha256"]:
+                raise ValueError("Audited PNG changed after writing sidecars")
+    return report
+
+
+def _add_atmosphere_common_args(parser):
+    parser.add_argument("--recipe", type=Path, help="Read raw options or the recipe in a previous JSON report")
+    parser.add_argument("--spec", type=Path, help="JSON spec defining flushes, wisps, bloom, and occluders")
+    parser.add_argument("--original", help="8-bit RGB/RGBA source image")
+    parser.add_argument("--out", help="Output path, required on the CLI or in the recipe/spec (render: PNG)")
+    parser.add_argument("--json-out", help="Report path (default: output path with .json suffix)")
+    parser.add_argument("--mask", help="Optional full-canvas effect mask limiting all layers")
+    parser.add_argument("--occluder", action="append", type=parse_occluder_arg,
+                        help="Polygon exclusion zone 'x1,y1;x2,y2;x3,y3;...' protected from effects (repeatable)")
+    parser.add_argument("--occluder-feather", type=float, help="Exclusion edge feather blur radius [0,256] (default: 4.0)")
+    parser.add_argument("--blend-space", choices=("srgb", "linear"), help="Working color space (default: srgb)")
+
+
 def _add_blur_common_args(parser):
     parser.add_argument("--recipe", type=Path, help="Read raw options or the recipe in a previous JSON report")
     parser.add_argument("--original", help="8-bit RGB/RGBA source image")
@@ -3089,6 +4780,15 @@ def build_parser():
     text_prev.add_argument("--preview-max-dim", type=int, help="Max edge length per preview panel [64,4096] (default: 960)")
     text_rend.add_argument("--mask-out", help="Optional full-canvas effective text alpha mask PNG")
 
+    atmo_p = top.add_parser("atmosphere", help="Deterministic local surface flush, rising vapor wisps, and highlight bloom")
+    atmo_actions = atmo_p.add_subparsers(dest="action", required=True)
+    atmo_prev = atmo_actions.add_parser("preview", help="2x2 diagnostic sheet (guides, effect map, result, split compare)")
+    atmo_rend = atmo_actions.add_parser("render", help="Full-resolution lossless PNG and disk audit")
+    _add_atmosphere_common_args(atmo_prev)
+    _add_atmosphere_common_args(atmo_rend)
+    atmo_prev.add_argument("--preview-max-dim", type=int, help="Max edge length per preview panel [64,4096] (default: 960)")
+    atmo_rend.add_argument("--mask-out", help="Optional full-canvas effective atmosphere mask PNG")
+
     fonts_p = top.add_parser("fonts", help="Inspect local system fonts and manage on-demand Google Fonts catalog")
     fonts_actions = fonts_p.add_subparsers(dest="action", required=True)
     for act_name, act_help in (
@@ -3171,6 +4871,31 @@ def main(argv: list[str] | None = None) -> int:
             args["regions"] = args.pop("region")
             params.update({k: v for k, v in args.items() if v is not None})
             report = run_blur(params, mode, recipe_path=recipe_path)
+            code = 0 if report["status"] == "ok" else 2
+        elif module == "atmosphere":
+            mode = args.pop("action")
+            recipe_path = args.pop("recipe")
+            spec_path = args.pop("spec")
+            params = {}
+            if recipe_path is not None:
+                recipe_path = recipe_path.expanduser().resolve()
+                params.update(_load_recipe_dict(recipe_path))
+            if spec_path is not None:
+                spec_path = spec_path.expanduser().resolve()
+                loaded_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded_spec, dict):
+                    raise ValueError("Expected a JSON object for --spec")
+                params.update(loaded_spec)
+            occ_cli = args.pop("occluder")
+            if occ_cli:
+                existing_occ = params.get("occluders")
+                if existing_occ is None:
+                    existing_occ = []
+                elif not isinstance(existing_occ, (list, tuple)):
+                    raise ValueError("occluders must be a list of polygons")
+                params["occluders"] = list(existing_occ) + list(occ_cli)
+            params.update({k: v for k, v in args.items() if v is not None})
+            report = run_atmosphere(params, mode, recipe_path=recipe_path, spec_path=spec_path)
             code = 0 if report["status"] == "ok" else 2
         elif module == "text":
             mode = args.pop("action")
